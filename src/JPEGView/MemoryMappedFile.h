@@ -84,19 +84,13 @@ public:
             return false;
         }
 
-        m_pData = ::MapViewOfFile(m_hMapping, FILE_MAP_READ, 0, 0, 0);
-        if (!m_pData) {
-            Close();
-            return false;
-        }
+		m_pData = ::MapViewOfFile(m_hMapping, FILE_MAP_READ, 0, 0, 0);
+		if (!m_pData) {
+			Close();
+			return false;
+		}
 
-        // Asynchronously pre-fault file memory pages into RAM
-        WIN32_MEMORY_RANGE_ENTRY memRange;
-        memRange.VirtualAddress = m_pData;
-        memRange.NumberOfBytes = m_size;
-        ::PrefetchVirtualMemory(::GetCurrentProcess(), 1, &memRange, 0);
-
-        return true;
+		return true;
     }
 
     void Close() {

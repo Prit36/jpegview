@@ -19,6 +19,7 @@
 #include <setjmp.h>
 #include <thread>
 #include <vector>
+#include <intrin.h>
 #ifdef JPEGVIEW_DECODE_PROFILE
 #include <chrono>
 #include <cstdio>
@@ -1084,6 +1085,629 @@ static bool OutputProgressiveBand(const unsigned char* buf, size_t sz,
 	return true;
 }
 
+static const uint8_t kProgNaturalOrder[64] = {
+	 0,  1,  8, 16,  9,  2,  3, 10,
+	17, 24, 32, 25, 18, 11,  4,  5,
+	12, 19, 26, 33, 40, 48, 41, 34,
+	27, 20, 13,  6,  7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36,
+	29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46,
+	53, 60, 61, 54, 47, 55, 62, 63
+};
+
+struct ProgFastHuff {
+	static constexpr int FAST_BITS = 12;
+	uint16_t fast[1 << FAST_BITS];
+	int32_t maxcode[18];
+	int32_t valoffset[18];
+	uint8_t huffval[256];
+	bool valid = false;
+
+	void Build(const uint8_t bits[17], const uint8_t* vals) {
+		valid = true;
+		uint32_t huffsize[257], huffcode[257];
+		int p = 0;
+		for (int l = 1; l <= 16; l++) {
+			for (int i = 0; i < bits[l]; i++) huffsize[p++] = l;
+		}
+		huffsize[p] = 0;
+		if (p > 256) { valid = false; return; }
+		memcpy(huffval, vals, p);
+		uint32_t code = 0;
+		int si = (int)huffsize[0];
+		p = 0;
+		while (huffsize[p]) {
+			while ((int)huffsize[p] == si) {
+				huffcode[p++] = code;
+				code++;
+			}
+			code <<= 1;
+			si++;
+		}
+		p = 0;
+		for (int l = 1; l <= 16; l++) {
+			if (bits[l]) {
+				valoffset[l] = p - (int32_t)huffcode[p];
+				p += bits[l];
+				maxcode[l] = (int32_t)huffcode[p - 1];
+			} else {
+				valoffset[l] = 0;
+				maxcode[l] = -1;
+			}
+		}
+		maxcode[17] = 0x7FFFFFFF;
+		memset(fast, 0, sizeof(fast));
+		p = 0;
+		for (int l = 1; l <= FAST_BITS; l++) {
+			int cnt = bits[l], shift = FAST_BITS - l;
+			for (int i = 0; i < cnt; i++, p++) {
+				uint32_t c = huffcode[p] << shift;
+				uint16_t entry = (uint16_t)((l << 8) | huffval[p]);
+				uint32_t fill = 1u << shift;
+				for (uint32_t j = 0; j < fill; j++) fast[c + j] = entry;
+			}
+		}
+	}
+};
+
+struct ProgParsedScan {
+	size_t dataStart, dataEnd;
+	int ns, compIdx[4], dcTbl[4], acTbl[4], ss, se, ah, al, dri;
+	ProgFastHuff dc[4], ac[4];
+};
+struct ProgCompInfo { int id, h, v, wb, hb, bpr, rowBlocks; };
+struct ProgMeta {
+	int w, h, comps, max_h, max_v, mcu_cols, mcu_rows;
+	ProgCompInfo ci[4];
+	std::vector<ProgParsedScan> scans;
+};
+
+#define PJ_REFILL_SLOW() do { \
+	while (bn < 40) { \
+		if (ptr >= end || hitM) { bb <<= 8; bn += 8; continue; } \
+		uint8_t b_ = *ptr++; \
+		if (b_ == 0xFF) { \
+			if (ptr < end) { \
+				uint8_t m_ = *ptr; \
+				if (m_ == 0x00) ptr++; \
+				else { ptr--; hitM = true; bb <<= 8; bn += 8; continue; } \
+			} \
+		} \
+		bb = (bb << 8) | b_; bn += 8; \
+	} \
+} while(0)
+
+#define PJ_ENSURE32() do { \
+	if (bn < 32) { \
+		if (!hitM && ptr + 8 <= end) { \
+			uint64_t raw_ = *(const uint64_t*)ptr; \
+			if (((~raw_ - 0x0101010101010101ULL) & raw_ & 0x8080808080808080ULL) == 0) { \
+				uint64_t be_ = _byteswap_uint64(raw_); \
+				int need_ = (64 - bn) & ~7; \
+				bb = (bb << need_) | (be_ >> (64 - need_)); \
+				bn += need_; ptr += (need_ >> 3); \
+			} else { PJ_REFILL_SLOW(); } \
+		} else { PJ_REFILL_SLOW(); } \
+	} \
+} while(0)
+
+#define PJ_DECODE_HUFF(sym, tbl) do { \
+	PJ_ENSURE32(); \
+	uint32_t idx_ = (uint32_t)(bb >> (bn - ProgFastHuff::FAST_BITS)) & ((1 << ProgFastHuff::FAST_BITS) - 1); \
+	uint16_t e_ = (tbl).fast[idx_]; \
+	if (e_) { bn -= (e_ >> 8); (sym) = e_ & 0xFF; } \
+	else { \
+		int l_ = ProgFastHuff::FAST_BITS + 1; \
+		int32_t c_ = (int32_t)((bb >> (bn - l_)) & ((1 << l_) - 1)); \
+		while (c_ > (tbl).maxcode[l_]) { l_++; c_ = (int32_t)((bb >> (bn - l_)) & ((1 << l_) - 1)); } \
+		bn -= l_; \
+		(sym) = (l_ > 16) ? 0 : (tbl).huffval[(c_ + (tbl).valoffset[l_]) & 0xFF]; \
+	} \
+} while(0)
+
+__forceinline int ProgHuffExtend(int x, int s) {
+	int vt = (-1 << s) + 1;
+	return x < (1 << (s - 1)) ? (x + vt) : x;
+}
+
+static bool ParseProgMeta(const uint8_t* buf, size_t sz, ProgMeta& pd) {
+	ProgFastHuff dc[4], ac[4];
+	int dri = 0;
+	pd = ProgMeta{};
+	size_t i = 2;
+	while (i < sz - 1) {
+		if (buf[i] != 0xFF) { i++; continue; }
+		while (i < sz && buf[i] == 0xFF) i++;
+		if (i >= sz) break;
+		uint8_t m = buf[i++];
+		if (m == 0xD8 || (m >= 0xD0 && m <= 0xD7) || m == 0x01) continue;
+		if (m == 0xD9) break;
+		if (i + 2 > sz) return false;
+		uint16_t L = (buf[i] << 8) | buf[i + 1];
+		if (L < 2 || i + L > sz) return false;
+		const uint8_t* p = buf + i + 2;
+		size_t plen = L - 2;
+		if (m == 0xC2) {
+			if (plen < 6 || p[0] != 8) return false;
+			pd.h = (p[1] << 8) | p[2];
+			pd.w = (p[3] << 8) | p[4];
+			pd.comps = p[5];
+			if (pd.comps != 3 || plen < (size_t)(6 + 3 * pd.comps)) return false;
+			for (int c = 0; c < pd.comps; c++) {
+				pd.ci[c].id = p[6 + c * 3];
+				pd.ci[c].h = p[6 + c * 3 + 1] >> 4;
+				pd.ci[c].v = p[6 + c * 3 + 1] & 15;
+				if (pd.ci[c].h < 1 || pd.ci[c].h > 4 || pd.ci[c].v < 1 || pd.ci[c].v > 4) return false;
+				pd.max_h = max(pd.max_h, pd.ci[c].h);
+				pd.max_v = max(pd.max_v, pd.ci[c].v);
+			}
+		} else if (m == 0xC0 || m == 0xC1 || m == 0xC3 || m == 0xC9 || m == 0xCA || m == 0xCB) {
+			return false; // Non-SOF2 or arithmetic
+		} else if (m == 0xDD) {
+			if (plen < 2) return false;
+			dri = (p[0] << 8) | p[1];
+		} else if (m == 0xC4) {
+			size_t off = 0;
+			while (off + 17 <= plen) {
+				int tc = p[off] >> 4, th = p[off] & 15;
+				off++;
+				if (th >= 4 || tc > 1) return false;
+				uint8_t bits[17]{};
+				int sum = 0;
+				for (int k = 1; k <= 16; k++) { bits[k] = p[off++]; sum += bits[k]; }
+				if (off + sum > plen) return false;
+				if (tc == 0) dc[th].Build(bits, p + off);
+				else ac[th].Build(bits, p + off);
+				off += sum;
+			}
+		} else if (m == 0xDA) {
+			if (plen < 1) return false;
+			ProgParsedScan sc{};
+			sc.ns = p[0];
+			if (sc.ns < 1 || sc.ns > 3 || plen < (size_t)(4 + 2 * sc.ns)) return false;
+			for (int j = 0; j < sc.ns; j++) {
+				int cid = p[1 + 2 * j], idx = -1;
+				for (int c = 0; c < pd.comps; c++) if (pd.ci[c].id == cid) idx = c;
+				if (idx < 0) return false;
+				sc.compIdx[j] = idx;
+				sc.dcTbl[j] = p[2 + 2 * j] >> 4;
+				sc.acTbl[j] = p[2 + 2 * j] & 15;
+			}
+			sc.ss = p[1 + 2 * sc.ns];
+			sc.se = p[2 + 2 * sc.ns];
+			sc.ah = p[3 + 2 * sc.ns] >> 4;
+			sc.al = p[3 + 2 * sc.ns] & 15;
+			sc.dri = dri;
+			if (sc.ss > sc.se || sc.se > 63 || sc.ah > 13 || sc.al > 13) return false;
+			if (sc.ss == 0 && sc.se != 0) return false;
+			if (sc.ss >= 1 && sc.ns != 1) return false;
+			for (int j = 0; j < sc.ns; j++) {
+				if (sc.ss == 0) {
+					if (sc.ah == 0 && (sc.dcTbl[j] >= 4 || !dc[sc.dcTbl[j]].valid)) return false;
+				} else {
+					if (sc.acTbl[j] >= 4 || !ac[sc.acTbl[j]].valid) return false;
+				}
+			}
+			for (int k = 0; k < 4; k++) { sc.dc[k] = dc[k]; sc.ac[k] = ac[k]; }
+			sc.dataStart = i + L;
+			size_t n = sc.dataStart;
+			while (n < sz - 1) {
+				const uint8_t* ffp = (const uint8_t*)memchr(buf + n, 0xFF, sz - 1 - n);
+				if (!ffp) { n = sz; break; }
+				n = (size_t)(ffp - buf);
+				if (buf[n + 1] != 0x00 && !(buf[n + 1] >= 0xD0 && buf[n + 1] <= 0xD7)) break;
+				n += 2;
+			}
+			sc.dataEnd = n;
+			pd.scans.push_back(std::move(sc));
+			i = n;
+			continue;
+		}
+		i += L;
+	}
+	if (pd.w <= 0 || pd.h <= 0 || pd.scans.empty()) return false;
+	pd.mcu_cols = (pd.w + pd.max_h * 8 - 1) / (pd.max_h * 8);
+	pd.mcu_rows = (pd.h + pd.max_v * 8 - 1) / (pd.max_v * 8);
+	for (int c = 0; c < pd.comps; c++) {
+		pd.ci[c].wb = (int)(((int64_t)pd.w * pd.ci[c].h + pd.max_h * 8 - 1) / (pd.max_h * 8));
+		pd.ci[c].hb = (int)(((int64_t)pd.h * pd.ci[c].v + pd.max_v * 8 - 1) / (pd.max_v * 8));
+		pd.ci[c].bpr = pd.mcu_cols * pd.ci[c].h;
+		pd.ci[c].rowBlocks = pd.mcu_rows * pd.ci[c].v;
+	}
+	return true;
+}
+
+static void DecodeProgDCScan(const uint8_t* buf, const ProgParsedScan& sc, const ProgMeta& pd, int16_t* dcOut[3]) {
+	const uint8_t* ptr = buf + sc.dataStart;
+	const uint8_t* end = buf + sc.dataEnd;
+	uint64_t bb = 0; int bn = 0; bool hitM = false;
+	int lastDC[3]{};
+	int restarts = sc.dri, p1 = 1 << sc.al;
+	auto handleRst = [&]() {
+		while (ptr + 1 < end) {
+			if (ptr[0] == 0xFF) {
+				uint8_t m = ptr[1];
+				if (m >= 0xD0 && m <= 0xD7) { ptr += 2; bb = 0; bn = 0; hitM = false; return; }
+				if (m == 0x00) { ptr += 2; continue; }
+				return;
+			}
+			ptr++;
+		}
+	};
+	if (sc.ns == 1) {
+		int c = sc.compIdx[0], wb = pd.ci[c].wb, hb = pd.ci[c].hb, bpr = pd.ci[c].bpr;
+		const auto& tbl = sc.dc[sc.dcTbl[0]];
+		int16_t* dst = dcOut[c];
+		for (int y = 0; y < hb; y++) {
+			int16_t* row = dst + (size_t)y * bpr;
+			for (int x = 0; x < wb; x++) {
+				if (sc.dri && restarts == 0) { handleRst(); lastDC[c] = 0; restarts = sc.dri; }
+				if (sc.ah == 0) {
+					int s; PJ_DECODE_HUFF(s, tbl);
+					if (s) { PJ_ENSURE32(); bn -= s; int r = (int)((bb >> bn) & ((1ULL << s) - 1)); s = ProgHuffExtend(r, s); }
+					lastDC[c] += s;
+					row[x] = (int16_t)(lastDC[c] << sc.al);
+				} else {
+					PJ_ENSURE32(); bn--;
+					if ((bb >> bn) & 1) row[x] |= p1;
+				}
+				if (sc.dri) restarts--;
+			}
+		}
+	} else {
+		for (int my = 0; my < pd.mcu_rows; my++) {
+			for (int mx = 0; mx < pd.mcu_cols; mx++) {
+				if (sc.dri && restarts == 0) { handleRst(); lastDC[0] = lastDC[1] = lastDC[2] = 0; restarts = sc.dri; }
+				for (int j = 0; j < sc.ns; j++) {
+					int c = sc.compIdx[j];
+					const auto& tbl = sc.dc[sc.dcTbl[j]];
+					int hs = pd.ci[c].h, vs = pd.ci[c].v, bpr = pd.ci[c].bpr;
+					int16_t* base = dcOut[c] + (size_t)my * vs * bpr + mx * hs;
+					for (int vy = 0; vy < vs; vy++) {
+						int16_t* row = base + (size_t)vy * bpr;
+						for (int hx = 0; hx < hs; hx++) {
+							if (sc.ah == 0) {
+								int s; PJ_DECODE_HUFF(s, tbl);
+								if (s) { PJ_ENSURE32(); bn -= s; int r = (int)((bb >> bn) & ((1ULL << s) - 1)); s = ProgHuffExtend(r, s); }
+								lastDC[c] += s;
+								row[hx] = (int16_t)(lastDC[c] << sc.al);
+							} else {
+								PJ_ENSURE32(); bn--;
+								if ((bb >> bn) & 1) row[hx] |= p1;
+							}
+						}
+					}
+				}
+				if (sc.dri) restarts--;
+			}
+		}
+	}
+}
+
+static void DecodeProgACScan(const uint8_t* buf, const ProgParsedScan& sc, const ProgCompInfo& ci,
+							 int16_t* __restrict blocks, uint64_t* __restrict nzMasks) {
+	const uint8_t* ptr = buf + sc.dataStart;
+	const uint8_t* end = buf + sc.dataEnd;
+	uint64_t bb = 0; int bn = 0; bool hitM = false;
+	const ProgFastHuff tbl = sc.ac[sc.acTbl[0]];
+	const int wb = ci.wb, hb = ci.hb, bpr = ci.bpr, Ss = sc.ss, Se = sc.se, Al = sc.al;
+	uint32_t eobrun = 0;
+	int restarts = sc.dri;
+	auto handleRst = [&]() {
+		while (ptr + 1 < end) {
+			if (ptr[0] == 0xFF) {
+				uint8_t m = ptr[1];
+				if (m >= 0xD0 && m <= 0xD7) { ptr += 2; bb = 0; bn = 0; hitM = false; return; }
+				if (m == 0x00) { ptr += 2; continue; }
+				return;
+			}
+			ptr++;
+		}
+	};
+	const uint64_t seMask = (Se >= 63) ? ~0ULL : ((1ULL << (Se + 1)) - 1);
+	const uint64_t fullBand = seMask ^ ((1ULL << Ss) - 1);
+
+	if (sc.ah == 0) {
+		for (int y = 0; y < hb; y++) {
+			size_t rowOff = (size_t)y * bpr;
+			for (int x = 0; x < wb; x++) {
+				if (sc.dri && restarts == 0) { handleRst(); eobrun = 0; restarts = sc.dri; }
+				if (eobrun > 0) {
+					eobrun--;
+				} else {
+					int16_t* blk = blocks + (rowOff + x) * 64;
+					uint64_t nz = nzMasks[rowOff + x];
+					for (int k = Ss; k <= Se; k++) {
+						int s; PJ_DECODE_HUFF(s, tbl);
+						int r = s >> 4; s &= 15;
+						if (s) {
+							k += r;
+							if (bn < s) PJ_ENSURE32();
+							bn -= s;
+							int bits = (int)((bb >> bn) & ((1ULL << s) - 1));
+							int val = ProgHuffExtend(bits, s);
+							if (k <= Se) { blk[kProgNaturalOrder[k]] = (int16_t)(val << Al); nz |= (1ULL << k); }
+						} else if (r == 15) {
+							k += 15;
+						} else {
+							eobrun = 1u << r;
+							if (r) { if (bn < r) PJ_ENSURE32(); bn -= r; eobrun += (uint32_t)((bb >> bn) & ((1ULL << r) - 1)); }
+							eobrun--;
+							break;
+						}
+					}
+					nzMasks[rowOff + x] = nz;
+				}
+				if (sc.dri) restarts--;
+			}
+		}
+	} else {
+		const int16_t p1 = (int16_t)(1 << Al), m1 = (int16_t)((-1) << Al);
+		for (int y = 0; y < hb; y++) {
+			size_t rowOff = (size_t)y * bpr;
+			for (int x = 0; x < wb; x++) {
+				if (sc.dri && restarts == 0) { handleRst(); eobrun = 0; restarts = sc.dri; }
+				size_t idx = rowOff + x;
+				uint64_t nz = nzMasks[idx];
+				if (eobrun > 0) {
+					uint64_t refMask = nz & fullBand;
+					if (refMask) {
+						int16_t* blk = blocks + idx * 64;
+						int cnt = (int)__popcnt64(refMask);
+						if (bn < cnt && cnt <= 32) PJ_ENSURE32();
+						while (refMask) {
+							unsigned long pos; _BitScanForward64(&pos, refMask); refMask &= refMask - 1;
+							if (bn == 0) PJ_ENSURE32();
+							bn--;
+							if ((bb >> bn) & 1) { int16_t& c = blk[kProgNaturalOrder[pos]]; c += (c >= 0) ? p1 : m1; }
+						}
+					}
+					eobrun--;
+					if (sc.dri) restarts--;
+					continue;
+				}
+				int16_t* blk = blocks + idx * 64;
+				int k = Ss;
+				while (k <= Se) {
+					int s; PJ_DECODE_HUFF(s, tbl);
+					int r = s >> 4; s &= 15;
+					int16_t newVal = 0;
+					if (s) {
+						if (bn == 0) PJ_ENSURE32();
+						bn--;
+						newVal = ((bb >> bn) & 1) ? p1 : m1;
+					} else if (r != 15) {
+						eobrun = 1u << r;
+						if (r) { if (bn < r) PJ_ENSURE32(); bn -= r; eobrun += (uint32_t)((bb >> bn) & ((1ULL << r) - 1)); }
+						break;
+					}
+					uint64_t suf = seMask & (~0ULL << k);
+					uint64_t zeros = (~nz) & suf;
+					for (int sk = 0; sk < r && zeros; sk++) zeros &= zeros - 1;
+					int kTarget = zeros ? (int)_tzcnt_u64(zeros) : (Se + 1);
+					uint64_t upMask = (kTarget >= 64) ? ~0ULL : ((1ULL << kTarget) - 1);
+					uint64_t refMask = nz & suf & upMask;
+					if (refMask) {
+						int cnt = (int)__popcnt64(refMask);
+						if (bn < cnt && cnt <= 32) PJ_ENSURE32();
+						while (refMask) {
+							unsigned long pos; _BitScanForward64(&pos, refMask); refMask &= refMask - 1;
+							if (bn == 0) PJ_ENSURE32();
+							bn--;
+							if ((bb >> bn) & 1) { int16_t& c = blk[kProgNaturalOrder[pos]]; c += (c >= 0) ? p1 : m1; }
+						}
+					}
+					if (s && kTarget <= Se) {
+						blk[kProgNaturalOrder[kTarget]] = newVal;
+						nz |= (1ULL << kTarget);
+					}
+					k = kTarget + 1;
+				}
+				nzMasks[idx] = nz;
+				if (eobrun > 0) {
+					if (k <= Se) {
+						uint64_t refMask = nz & seMask & (~0ULL << k);
+						if (refMask) {
+							int cnt = (int)__popcnt64(refMask);
+							if (bn < cnt && cnt <= 32) PJ_ENSURE32();
+							while (refMask) {
+								unsigned long pos; _BitScanForward64(&pos, refMask); refMask &= refMask - 1;
+								if (bn == 0) PJ_ENSURE32();
+								bn--;
+								if ((bb >> bn) & 1) { int16_t& c = blk[kProgNaturalOrder[pos]]; c += (c >= 0) ? p1 : m1; }
+							}
+						}
+					}
+					eobrun--;
+				}
+				if (sc.dri) restarts--;
+			}
+		}
+	}
+}
+
+#undef PJ_DECODE_HUFF
+#undef PJ_ENSURE32
+#undef PJ_REFILL_SLOW
+
+struct ProgFlatHolder {
+	JBLOCKROW* rowPtrs = nullptr;
+};
+struct ProgHookClient {
+	ProgFlatHolder holders[3];
+	int nextReq = 0;
+};
+static jvirt_barray_ptr ProgHookRequestBarray(j_common_ptr common, int, boolean, JDIMENSION, JDIMENSION, JDIMENSION) {
+	auto* hc = static_cast<ProgHookClient*>(common->client_data);
+	if (hc->nextReq >= 3) return nullptr;
+	return reinterpret_cast<jvirt_barray_ptr>(&hc->holders[hc->nextReq++]);
+}
+static void ProgHookRealizeArrays(j_common_ptr) {}
+static JBLOCKARRAY ProgHookAccessBarray(j_common_ptr, jvirt_barray_ptr ptr, JDIMENSION startRow, JDIMENSION, boolean) {
+	auto* h = reinterpret_cast<ProgFlatHolder*>(ptr);
+	return h->rowPtrs + startRow;
+}
+
+static bool OutputProgressiveFlatBand(const unsigned char* buf, size_t sz,
+	int scanCount, int (*coefBits)[64], JBLOCKROW* const rowPtrs[3],
+	int first, int last, unsigned char* out, size_t pitch) {
+	jpeg_decompress_struct cinfo = {};
+	ErrMgr err;
+	cinfo.err = jpeg_std_error(&err.pub);
+	err.pub.error_exit = error_exit;
+	err.pub.emit_message = output_message;
+	if (setjmp(err.jmp)) { jpeg_destroy_decompress(&cinfo); return false; }
+	jpeg_create_decompress(&cinfo);
+	jpeg_mem_src(&cinfo, buf, (unsigned long)sz);
+	if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+		jpeg_destroy_decompress(&cinfo); return false;
+	}
+	ProgHookClient hc{};
+	for (int c = 0; c < 3; c++) hc.holders[c].rowPtrs = rowPtrs[c];
+	cinfo.client_data = &hc;
+	cinfo.mem->request_virt_barray = ProgHookRequestBarray;
+	cinfo.mem->realize_virt_arrays = ProgHookRealizeArrays;
+	cinfo.mem->access_virt_barray = ProgHookAccessBarray;
+	cinfo.buffered_image = TRUE;
+	cinfo.out_color_space = JCS_EXT_BGR;
+	cinfo.dct_method = JDCT_IFAST;
+	cinfo.do_fancy_upsampling = FALSE;
+	cinfo.dither_mode = JDITHER_NONE;
+	jpeg_start_decompress(&cinfo);
+	cinfo.inputctl->eoi_reached = TRUE;
+	cinfo.input_scan_number = scanCount;
+	cinfo.input_iMCU_row = cinfo.total_iMCU_rows;
+	cinfo.coef_bits = coefBits;
+	jpeg_start_output(&cinfo, scanCount);
+	if (jpeg_skip_scanlines(&cinfo, first) != (JDIMENSION)first) {
+		jpeg_destroy_decompress(&cinfo); return false;
+	}
+	JSAMPROW rows[16];
+	while ((int)cinfo.output_scanline < last) {
+		int start = (int)cinfo.output_scanline;
+		int count = min(16, last - start);
+		for (int r = 0; r < count; ++r) rows[r] = out + (size_t)(start + r) * pitch;
+		if (!jpeg_read_scanlines(&cinfo, rows, count)) {
+			jpeg_destroy_decompress(&cinfo); return false;
+		}
+	}
+	jpeg_destroy_decompress(&cinfo);
+	return true;
+}
+
+static unsigned char* TryDecodeProgressiveParallel(const unsigned char* buf, size_t sz,
+	int expectedW, int expectedH, int expectedSubsampling, ProgressFn progress, void* user) {
+	ProgMeta pd;
+	if (!ParseProgMeta(buf, sz, pd) || pd.w != expectedW || pd.h != expectedH || pd.comps != 3) {
+		return nullptr;
+	}
+	std::vector<int> dcScans, acScans[3];
+	int coefBits[2][3][64];
+	for (int d = 0; d < 2; d++)
+		for (int c = 0; c < 3; c++)
+			for (int k = 0; k < 64; k++) coefBits[d][c][k] = -1;
+	for (int i = 0; i < (int)pd.scans.size(); i++) {
+		const auto& sc = pd.scans[i];
+		if (sc.ss == 0 && sc.se == 0) {
+			dcScans.push_back(i);
+			for (int j = 0; j < sc.ns; j++) {
+				int c = sc.compIdx[j];
+				coefBits[0][c][0] = coefBits[1][c][0] = sc.al;
+			}
+		} else if (sc.ns == 1 && sc.ss >= 1) {
+			int c = sc.compIdx[0];
+			acScans[c].push_back(i);
+			for (int k = sc.ss; k <= sc.se; k++) coefBits[0][c][k] = coefBits[1][c][k] = sc.al;
+		} else {
+			return nullptr;
+		}
+	}
+
+	struct ProgBuffers {
+		int16_t* dcOut[3]{};
+		int16_t* blocks[3]{};
+		uint64_t* nzMasks[3]{};
+		~ProgBuffers() {
+			for (int c = 0; c < 3; c++) {
+				free(dcOut[c]);
+				if (blocks[c]) VirtualFree(blocks[c], 0, MEM_RELEASE);
+				if (nzMasks[c]) VirtualFree(nzMasks[c], 0, MEM_RELEASE);
+			}
+		}
+	} pbuf;
+
+	std::vector<JBLOCKROW> rowPtrs[3];
+	std::atomic<bool> allocOk(true);
+	std::thread tDC([&]() {
+		for (int c = 0; c < 3; c++) {
+			size_t nb = (size_t)pd.ci[c].bpr * pd.ci[c].rowBlocks;
+			pbuf.dcOut[c] = (int16_t*)calloc(nb, sizeof(int16_t));
+			if (!pbuf.dcOut[c]) { allocOk = false; return; }
+		}
+		for (int idx : dcScans) DecodeProgDCScan(buf, pd.scans[idx], pd, pbuf.dcOut);
+	});
+	auto runComp = [&](int c) {
+		size_t nb = (size_t)pd.ci[c].bpr * pd.ci[c].rowBlocks;
+		pbuf.blocks[c] = (int16_t*)VirtualAlloc(nullptr, nb * 64 * sizeof(int16_t), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+		pbuf.nzMasks[c] = (uint64_t*)VirtualAlloc(nullptr, nb * sizeof(uint64_t), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+		if (!pbuf.blocks[c] || !pbuf.nzMasks[c]) { allocOk = false; return; }
+		rowPtrs[c].resize(pd.ci[c].rowBlocks);
+		for (int r = 0; r < pd.ci[c].rowBlocks; r++) {
+			rowPtrs[c][r] = (JBLOCKROW)(pbuf.blocks[c] + (size_t)r * pd.ci[c].bpr * 64);
+		}
+		for (int idx : acScans[c]) DecodeProgACScan(buf, pd.scans[idx], pd.ci[c], pbuf.blocks[c], pbuf.nzMasks[c]);
+	};
+	std::thread tC0(runComp, 0), tC1(runComp, 1), tC2(runComp, 2);
+	tDC.join(); tC0.join(); tC1.join(); tC2.join();
+	for (int c = 0; c < 3; c++) {
+		if (pbuf.nzMasks[c]) {
+			VirtualFree(pbuf.nzMasks[c], 0, MEM_RELEASE);
+			pbuf.nzMasks[c] = nullptr;
+		}
+	}
+	if (!allocOk.load()) return nullptr;
+
+	size_t pitch = ((size_t)expectedW * 3 + 3) & ~(size_t)3;
+	unsigned char* out = new(std::nothrow) unsigned char[pitch * expectedH];
+	if (!out) return nullptr;
+
+	const int workers = min(12, (int)ProcessorCount::Available());
+	std::atomic<bool> ok(true);
+	std::vector<std::thread> threads;
+	int mcuHeight = pd.max_v * DCTSIZE;
+	int mcuRows = pd.mcu_rows;
+	JBLOCKROW* rptrs[3] = { rowPtrs[0].data(), rowPtrs[1].data(), rowPtrs[2].data() };
+	const int scanCount = (int)pd.scans.size();
+
+	for (int t = 0; t < workers; ++t) {
+		int mr0 = mcuRows * t / workers;
+		int mr1 = mcuRows * (t + 1) / workers;
+		int first = mr0 * mcuHeight;
+		int last = min(expectedH, mr1 * mcuHeight);
+		if (first >= last) continue;
+		threads.emplace_back([&, mr0, mr1, first, last] {
+			for (int c = 0; c < 3; c++) {
+				int r0 = mr0 * pd.ci[c].v, r1 = min(pd.ci[c].rowBlocks, mr1 * pd.ci[c].v);
+				size_t b0 = (size_t)r0 * pd.ci[c].bpr, b1 = (size_t)r1 * pd.ci[c].bpr;
+				int16_t* blk = pbuf.blocks[c];
+				const int16_t* dc = pbuf.dcOut[c];
+				for (size_t b = b0; b < b1; b++) blk[b * 64] = dc[b];
+			}
+			if (!OutputProgressiveFlatBand(buf, sz, scanCount, coefBits[0], rptrs, first, last, out, pitch)) ok = false;
+		});
+	}
+	for (auto& thread : threads) thread.join();
+	for (int c = 0; c < 3; c++) {
+		free(pbuf.dcOut[c]); pbuf.dcOut[c] = nullptr;
+		if (pbuf.blocks[c]) { VirtualFree(pbuf.blocks[c], 0, MEM_RELEASE); pbuf.blocks[c] = nullptr; }
+	}
+	if (!ok) { delete[] out; return nullptr; }
+	(void)expectedSubsampling;
+	if (progress) progress(user, out, expectedW, expectedH);
+	return out;
+}
+
 static unsigned char* DecodeProgressiveShared(const unsigned char* buf, size_t sz,
 	int& width, int& height, int& subsampling, ProgressFn progress, void* user) {
 	jpeg_decompress_struct cinfo = {};
@@ -1103,6 +1727,10 @@ static unsigned char* DecodeProgressiveShared(const unsigned char* buf, size_t s
 	int hs = cinfo.comp_info[0].h_samp_factor, vs = cinfo.comp_info[0].v_samp_factor;
 	int hc = cinfo.comp_info[1].h_samp_factor, vc = cinfo.comp_info[1].v_samp_factor;
 	subsampling = hc == hs ? (vc == vs ? 0 : 4) : (vc == vs ? (hc*4 == hs ? 5 : 1) : 2);
+	if (unsigned char* fastOut = TryDecodeProgressiveParallel(buf, sz, width, height, subsampling, progress, user)) {
+		jpeg_destroy_decompress(&cinfo);
+		return fastOut;
+	}
 	jvirt_barray_ptr* arrays = jpeg_read_coefficients(&cinfo);
 	if (!arrays) { jpeg_destroy_decompress(&cinfo); return nullptr; }
 	size_t pitch = ((size_t)width*3+3)&~(size_t)3;

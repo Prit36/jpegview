@@ -146,17 +146,33 @@ CJPEGImage::CJPEGImage(int nWidth, int nHeight, void* pPixels, void* pEXIFData, 
 	m_dRotationLQ = 0.0;
 	m_bTrapezoidValid = false;
 
-	// Create the LDC object on the image (lazy second-phase evaluation)
-	m_pLDC = (pLDC == NULL) ? (new CLocalDensityCorr(*this, false)) : pLDC;
-	m_bLDCOwned = pLDC == NULL;
-	if (nJPEGHash == 0) {
-		// Use the decompressed pixel hash in this case
-		m_nPixelHash = m_pLDC->GetPixelHash();
+	// Create the LDC object lazily when actually needed (histogram/LDC/ParamDB/nightshot)
+	m_pLDC = pLDC;
+	m_bLDCOwned = (pLDC == NULL);
+	if (pLDC != NULL) {
+		if (nJPEGHash == 0) {
+			m_nPixelHash = pLDC->GetPixelHash();
+		}
+		m_fLightenShadowFactor = 1.0f - pLDC->GetHistogram()->IsNightShot();
+	} else {
+		m_fLightenShadowFactor = 1.0f;
 	}
-	m_fLightenShadowFactor = 1.0f - m_pLDC->GetHistogram()->IsNightShot();
 
 	// Initialize to INI value, may be overriden later by parameter DB
 	memcpy(m_fColorCorrectionFactors, CSettingsProvider::This().ColorCorrectionAmounts(), sizeof(m_fColorCorrectionFactors));
+}
+
+void CJPEGImage::EnsureLDC() const {
+	if (m_pLDC != NULL || m_pOrigPixels == NULL) {
+		return;
+	}
+	const_cast<CJPEGImage*>(this)->EnsureRotationApplied();
+	m_pLDC = new CLocalDensityCorr(*this, false);
+	m_bLDCOwned = true;
+	if (m_nPixelHash == 0) {
+		m_nPixelHash = m_pLDC->GetPixelHash();
+	}
+	m_fLightenShadowFactor = 1.0f - m_pLDC->GetHistogram()->IsNightShot();
 }
 
 CJPEGImage::~CJPEGImage(void) {
@@ -859,6 +875,7 @@ void CJPEGImage::VerifyDIBPixelsCreated() {
 }
 
 float CJPEGImage::IsNightShot() const {
+	EnsureLDC();
 	if (m_pLDC != NULL) {
 		return m_pLDC->GetHistogram()->IsNightShot();
 	} else {
@@ -867,6 +884,7 @@ float CJPEGImage::IsNightShot() const {
 }
 
 float CJPEGImage::IsSunset() const {
+	EnsureLDC();
 	if (m_pLDC != NULL) {
 		return m_pLDC->IsSunset();
 	} else {
@@ -891,7 +909,7 @@ void CJPEGImage::RestoreInitialParameters(LPCTSTR sFileName, const CImageProcess
 	m_dInitialZoom = dZoom;
 	m_initialOffsets = offsets;
 
-	CParameterDBEntry* dbEntry = CParameterDB::This().FindEntry(GetPixelHash());
+	CParameterDBEntry* dbEntry = CParameterDB::This().IsEmpty() ? NULL : CParameterDB::This().FindEntry(GetPixelHash());
 	m_bInParamDB = dbEntry != NULL;
 	m_bHasZoomStoredInParamDB = m_bInParamDB && dbEntry->HasZoomOffsetStored();
 	bool bKeepParams = ::GetProcessingFlag(procFlags, PFLAG_KeepParams);
@@ -907,7 +925,9 @@ void CJPEGImage::RestoreInitialParameters(LPCTSTR sFileName, const CImageProcess
 		m_eProcFlagsInitial = bKeepParams ? procFlags : GetProcFlagsIncludeExcludeFolders(sFileName, procFlags);
 		procFlags = m_eProcFlagsInitial;
 		m_imageProcParamsInitial = imageProcParams;
-		m_imageProcParamsInitial.LightenShadows *= m_fLightenShadowFactor;
+		if (::GetProcessingFlag(m_eProcFlagsInitial, PFLAG_LDC)) {
+			m_imageProcParamsInitial.LightenShadows *= GetLightenShadowFactor();
+		}
 	}
 }
 
@@ -915,22 +935,24 @@ void CJPEGImage::GetFileParams(LPCTSTR sFileName, EProcessingFlags& eFlags, CIma
 	if (IsClipboardImage()) {
 		return;
 	}
-	CParameterDBEntry* dbEntry = CParameterDB::This().FindEntry(GetPixelHash());
+	CParameterDBEntry* dbEntry = CParameterDB::This().IsEmpty() ? NULL : CParameterDB::This().FindEntry(GetPixelHash());
 	if (m_bInParamDB) {
 		CRotationParams notUsed(0);
 		if (!::GetProcessingFlag(eFlags, PFLAG_KeepParams)) {
 			dbEntry->WriteToProcessParams(params, eFlags, notUsed);
 		}
 	} else {
-		params.LightenShadows *= m_fLightenShadowFactor;
 		if (!::GetProcessingFlag(eFlags, PFLAG_KeepParams)) {
 			eFlags = GetProcFlagsIncludeExcludeFolders(sFileName, eFlags);
+		}
+		if (::GetProcessingFlag(eFlags, PFLAG_LDC)) {
+			params.LightenShadows *= const_cast<CJPEGImage*>(this)->GetLightenShadowFactor();
 		}
 	}
 }
 
 void CJPEGImage::SetFileDependentProcessParams(LPCTSTR sFileName, CProcessParams* pParams) {
-	CParameterDBEntry* dbEntry = CParameterDB::This().FindEntry(GetPixelHash());
+	CParameterDBEntry* dbEntry = CParameterDB::This().IsEmpty() ? NULL : CParameterDB::This().FindEntry(GetPixelHash());
 	m_bInParamDB = dbEntry != NULL;
 	m_bHasZoomStoredInParamDB = m_bInParamDB && dbEntry->HasZoomOffsetStored();
 	if (m_bInParamDB) {
@@ -942,9 +964,11 @@ void CJPEGImage::SetFileDependentProcessParams(LPCTSTR sFileName, CProcessParams
 		}
 	} else {
 		pParams->RotationParams.Rotation = GetRotationFromEXIF(pParams->RotationParams.Rotation);
-		pParams->ImageProcParams.LightenShadows *= m_fLightenShadowFactor;
 		if (!::GetProcessingFlag(pParams->ProcFlags, PFLAG_KeepParams)) {
 			pParams->ProcFlags = GetProcFlagsIncludeExcludeFolders(sFileName, pParams->ProcFlags);
+		}
+		if (::GetProcessingFlag(pParams->ProcFlags, PFLAG_LDC)) {
+			pParams->ImageProcParams.LightenShadows *= GetLightenShadowFactor();
 		}
 	}
 
@@ -970,6 +994,7 @@ void CJPEGImage::OrigToDIB(float & fX, float & fY) {
 }
 
 __int64 CJPEGImage::GetUncompressedPixelHash() const { 
+	EnsureLDC();
 	return (m_pLDC == NULL) ? 0 : m_pLDC->GetPixelHash(); 
 }
 
@@ -1235,21 +1260,24 @@ void* CJPEGImage::ApplyCorrectionLUTandLDC(const CImageProcessingParams & imageP
 		m_pLUTAllChannels = bNoContrastAndGammaLUT ? NULL : CBasicProcessing::CreateSingleChannelLUT(imageProcParams.Contrast, imageProcParams.Gamma);
 	}
 
-	// Calculate LDC if needed
-	if (m_pLDC == NULL) {
-		m_pLDC = new CLocalDensityCorr(*this, true);
+	// Calculate LDC / histogram only when LUTs or LDC actually require it
+	if (m_pLDC == NULL && (bLDC || bMustUse3ChannelLUT)) {
+		m_pLDC = new CLocalDensityCorr(*this, bLDC);
+		m_bLDCOwned = true;
+		if (m_nPixelHash == 0) m_nPixelHash = m_pLDC->GetPixelHash();
+		m_fLightenShadowFactor = 1.0f - m_pLDC->GetHistogram()->IsNightShot();
 		bLDCParametersChanged = true;
 	}
-	if (bLDC) {
+	if (bLDC && m_pLDC != NULL) {
 		// maybe only partially constructed, we need fully constructed object here
 		m_pLDC->VerifyFullyConstructed();
 	}
-	if (bLDCParametersChanged && m_pLDC->IsMaskAvailable()) {
+	if (bLDCParametersChanged && m_pLDC != NULL && m_pLDC->IsMaskAvailable()) {
 		m_pLDC->SetLDCAmount(imageProcParams.LightenShadows, imageProcParams.DarkenHighlights);
 	}
 
 	// Recalculate special histogram if needed
-	const CHistogram* pHistogram = m_pLDC->GetHistogram();
+	const CHistogram* pHistogram = (m_pLDC != NULL) ? m_pLDC->GetHistogram() : NULL;
 	bool bSpecialHistogram = false;
 	if (bMustUse3ChannelLUT) {
 		if (bAutoContrast && bAutoContrastSection && m_bLDCOwned && (!bAutoContrastSectionOld || bCorrectionFactorChanged || bColorCastCorrChanged)) {

@@ -3230,7 +3230,7 @@ void CMainDlg::AfterNewImageLoaded(bool bSynchronize, bool bAfterStartup, bool n
 		if (m_pCurrentImage != NULL) {
 			m_dCurrentInitialLightenShadows = m_pCurrentImage->GetInitialProcessParams().LightenShadows;
 			m_bCurrentImageInParamDB = m_pCurrentImage->IsInParamDB();
-			m_bCurrentImageIsSpecialProcessing = m_pCurrentImage->GetLightenShadowFactor() != 1.0f;
+			m_bCurrentImageIsSpecialProcessing = (m_bLDC || m_bKeepParams) ? (m_pCurrentImage->GetLightenShadowFactor() != 1.0f) : false;
 			if (!m_bKeepParams) {
 				m_bHQResampling = GetProcessingFlag(m_pCurrentImage->GetInitialProcessFlags(), PFLAG_HighQualityResampling);
 				m_bAutoContrast = GetProcessingFlag(m_pCurrentImage->GetInitialProcessFlags(), PFLAG_AutoContrast);

@@ -145,7 +145,7 @@ public:
 	const CHistogram* GetProcessedHistogram();
 
 	// Gets the hash value of the pixels, for JPEGs the hash is on the compressed pixels
-	__int64 GetPixelHash() const { return m_nPixelHash; }
+	__int64 GetPixelHash() const { EnsureLDC(); return m_nPixelHash; }
 
 	// Gets the pixel hash over the de-compressed pixels
 	__int64 GetUncompressedPixelHash() const;
@@ -284,7 +284,7 @@ public:
 	bool HasZoomStoredInParamDB() const { return m_bHasZoomStoredInParamDB; }
 
 	// Gets the factor to lighten shadows based on sunset and nightshot detection
-	float GetLightenShadowFactor() { return m_fLightenShadowFactor; }
+	float GetLightenShadowFactor() { EnsureLDC(); return m_fLightenShadowFactor; }
 
 	// Gets the EXIF data block (including the APP1 marker in the first two bytes) of the image. Returns NULL if none.
 	void* GetEXIFData() { return m_pEXIFData; }
@@ -368,7 +368,7 @@ private:
 	int m_nOrigWidth, m_nOrigHeight; // these may changes by rotation
 	int m_nInitOrigWidth, m_nInitOrigHeight; // original width of image when constructed (before any rotation and crop)
 	int m_nOriginalChannels;
-	__int64 m_nPixelHash;
+	mutable __int64 m_nPixelHash;
 	EImageFormat m_eImageFormat;
 	TJSAMP m_eJPEGChromoSampling;
 
@@ -413,7 +413,7 @@ private:
 	int m_nInitialRotation;
 	double m_dInitialZoom;
 	CPoint m_initialOffsets;
-	float m_fLightenShadowFactor;
+	mutable float m_fLightenShadowFactor;
 
 	bool m_bCropped; // Image has been cropped
 	bool m_bIsDestructivelyProcessed; // Original image pixels destructively processed (i.e. cropped or size changed)
@@ -451,8 +451,9 @@ private:
 	uint8* m_pLUTAllChannels; // for global contrast and brightness correction
 	uint8* m_pLUTRGB; // B,G,R three channel LUT
 	int32* m_pSaturationLUTs; // Saturation LUTs
-	CLocalDensityCorr* m_pLDC;
-	bool m_bLDCOwned;
+	mutable CLocalDensityCorr* m_pLDC;
+	mutable bool m_bLDCOwned;
+	void EnsureLDC() const;
 	float m_fColorCorrectionFactors[6];
 	float m_fColorCorrectionFactorsNull[6];
 

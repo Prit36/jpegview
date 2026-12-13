@@ -9,6 +9,7 @@
 #include <thread>
 #include <immintrin.h>
 #include <algorithm>
+#include <cmath>
 
 // YCbCr (BT.x) -> RGB conversion coefficients, mirroring libheif's nclx.cc
 // (get_Kr_Kb / get_YCbCr_to_RGB_coefficients) so results stay compatible
@@ -58,26 +59,48 @@ static inline unsigned char ClipU8Float(float fx)
 // and its neighbor), matching libheif's Op_YCbCr420_bilinear_to_YCbCr444:
 // chroma samples sit at the center of 2x2 luma blocks, weights are 3:1.
 // out even-x uses 3:1 left:right; odd-x uses 1:3. +2 / +8 rounding as in libheif.
+static inline void UpsampleRow16BilinearAVX2(const uint8_t* src, int cw, int* dst) {
+	dst[0] = src[0];
+	int cx = 0;
+#ifdef __AVX2__
+	const __m256i two = _mm256_set1_epi16(2);
+	for (; cx + 16 < cw; cx += 16) {
+		__m256i a = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(src + cx)));
+		__m256i b = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)(src + cx + 1)));
+		__m256i a3 = _mm256_add_epi16(_mm256_slli_epi16(a, 1), a);
+		__m256i b3 = _mm256_add_epi16(_mm256_slli_epi16(b, 1), b);
+		__m256i evn = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(a3, b), two), 2);
+		__m256i odd = _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(a, b3), two), 2);
+		__m256i pLo = _mm256_unpacklo_epi16(evn, odd);
+		__m256i pHi = _mm256_unpackhi_epi16(evn, odd);
+		__m256i q0 = _mm256_permute2x128_si256(pLo, pHi, 0x20);
+		__m256i q1 = _mm256_permute2x128_si256(pLo, pHi, 0x31);
+		int o = 2 * cx + 1;
+		_mm256_storeu_si256((__m256i*)(dst + o + 0), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(q0)));
+		_mm256_storeu_si256((__m256i*)(dst + o + 8), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(q0, 1)));
+		_mm256_storeu_si256((__m256i*)(dst + o + 16), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(q1)));
+		_mm256_storeu_si256((__m256i*)(dst + o + 24), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(q1, 1)));
+	}
+#endif
+	for (; cx < cw - 1; cx++) {
+		int o = 2 * cx + 1;
+		dst[o] = (3 * src[cx] + src[cx + 1] + 2) >> 2;
+		dst[o + 1] = (src[cx] + 3 * src[cx + 1] + 2) >> 2;
+	}
+}
+
 static void UpsampleChromaRowPairBilinear(const uint8_t* cbTop, const uint8_t* cbBot,
 	const uint8_t* crTop, const uint8_t* crBot,
 	int cw, int* cbOut0, int* cbOut1, int* crOut0, int* crOut1)
 {
-	// borders (first/last column replicate nearest sample with vertical blend)
+	UpsampleRow16BilinearAVX2(cbTop, cw, cbOut0);
+	UpsampleRow16BilinearAVX2(cbBot, cw, cbOut1);
+	UpsampleRow16BilinearAVX2(crTop, cw, crOut0);
+	UpsampleRow16BilinearAVX2(crBot, cw, crOut1);
 	cbOut0[0] = (3 * cbTop[0] + cbBot[0] + 2) >> 2;
 	cbOut1[0] = (cbTop[0] + 3 * cbBot[0] + 2) >> 2;
 	crOut0[0] = (3 * crTop[0] + crBot[0] + 2) >> 2;
 	crOut1[0] = (crTop[0] + 3 * crBot[0] + 2) >> 2;
-	for (int cx = 0; cx < cw - 1; cx++) {
-		int o = 2 * cx + 1;
-		cbOut0[o] = (3 * cbTop[cx] + cbTop[cx + 1] + 2) >> 2;
-		cbOut0[o + 1] = (cbTop[cx] + 3 * cbTop[cx + 1] + 2) >> 2;
-		cbOut1[o] = (3 * cbBot[cx] + cbBot[cx + 1] + 2) >> 2;
-		cbOut1[o + 1] = (cbBot[cx] + 3 * cbBot[cx + 1] + 2) >> 2;
-		crOut0[o] = (3 * crTop[cx] + crTop[cx + 1] + 2) >> 2;
-		crOut0[o + 1] = (crTop[cx] + 3 * crTop[cx + 1] + 2) >> 2;
-		crOut1[o] = (3 * crBot[cx] + crBot[cx + 1] + 2) >> 2;
-		crOut1[o + 1] = (crBot[cx] + 3 * crBot[cx + 1] + 2) >> 2;
-	}
 	if (cw >= 1) {
 		int o = 2 * (cw - 1);
 		cbOut0[o] = cbTop[cw - 1];
@@ -105,12 +128,78 @@ static void ConvertYCbCr420ToBGRA(const uint8_t* pY, int yStride,
 	uint8_t* pDst,
 	int width, int height,
 	bool hasAlpha, const uint8_t* pAlphaPlane, int alphaStride,
-	const YCbCrCoeffs& coeffs, bool fullRange, int bitDepth = 8)
+	const YCbCrCoeffs& coeffs, bool fullRange, int bitDepth = 8, unsigned int matrixCoeffs = 2)
 {
+	// For 8-bit full-range YCbCr420 + Alpha, match libheif's Op_YCbCr420_to_RGB32
+	// fixed-point nearest-neighbor conversion bit-for-bit.
+	if (hasAlpha && fullRange && bitDepth == 8 && pAlphaPlane != NULL &&
+		matrixCoeffs != 0 && matrixCoeffs != 8 && matrixCoeffs != 11 && matrixCoeffs != 14) {
+		const int r_cr_i = (int)std::llround(256.0 * (double)coeffs.r_cr);
+		const int g_cr_i = (int)std::llround(256.0 * (double)coeffs.g_cr);
+		const int g_cb_i = (int)std::llround(256.0 * (double)coeffs.g_cb);
+		const int b_cb_i = (int)std::llround(256.0 * (double)coeffs.b_cb);
+		const int cw = (width + 1) / 2;
+		const int workers = (int)ProcessorCount::Available();
+		#pragma omp parallel num_threads(workers)
+		{
+			const __m256i v128 = _mm256_set1_epi32(128);
+			const __m256i vrcr = _mm256_set1_epi32(r_cr_i);
+			const __m256i vgcr = _mm256_set1_epi32(g_cr_i);
+			const __m256i vgcb = _mm256_set1_epi32(g_cb_i);
+			const __m256i vbcb = _mm256_set1_epi32(b_cb_i);
+			const __m256i zero = _mm256_setzero_si256(), maxByte = _mm256_set1_epi32(255);
+			#pragma omp for schedule(static)
+			for (int row = 0; row < height; row++) {
+				const uint8_t* lineY = pY + (size_t)row * yStride;
+				const int cy = min(row >> 1, chromaRows - 1);
+				const uint8_t* lineCb = pCb + (size_t)cy * cbStride;
+				const uint8_t* lineCr = pCr + (size_t)cy * crStride;
+				const uint8_t* lineA = pAlphaPlane + (size_t)row * alphaStride;
+				uint8_t* out = pDst + (size_t)row * (size_t)width * 4;
+				int col = 0;
+#ifdef __AVX2__
+				for (; col + 8 <= width && (col >> 1) + 4 <= cw; col += 8) {
+					int cb4i, cr4i;
+					memcpy(&cb4i, lineCb + (col >> 1), 4);
+					memcpy(&cr4i, lineCr + (col >> 1), 4);
+					__m128i cb4 = _mm_cvtsi32_si128(cb4i);
+					__m128i cr4 = _mm_cvtsi32_si128(cr4i);
+					__m256i cb = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_unpacklo_epi8(cb4, cb4)), v128);
+					__m256i cr = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_unpacklo_epi8(cr4, cr4)), v128);
+					__m256i yv = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(lineY + col)));
+					__m256i bOff = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vbcb, cb), v128), 8);
+					__m256i gOff = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vgcb, cb), _mm256_mullo_epi32(vgcr, cr)), v128), 8);
+					__m256i rOff = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(vrcr, cr), v128), 8);
+					__m256i b = _mm256_min_epi32(maxByte, _mm256_max_epi32(zero, _mm256_add_epi32(yv, bOff)));
+					__m256i g = _mm256_min_epi32(maxByte, _mm256_max_epi32(zero, _mm256_add_epi32(yv, gOff)));
+					__m256i r = _mm256_min_epi32(maxByte, _mm256_max_epi32(zero, _mm256_add_epi32(yv, rOff)));
+					__m256i a = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(lineA + col))), 24);
+					__m256i bgra = _mm256_or_si256(_mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
+						_mm256_or_si256(_mm256_slli_epi32(r, 16), a));
+					_mm256_storeu_si256((__m256i*)(out + (size_t)col * 4), bgra);
+				}
+#endif
+				for (; col < width; col++) {
+					int yv = lineY[col];
+					int cx = col >> 1;
+					int cb = lineCb[cx] - 128;
+					int cr = lineCr[cx] - 128;
+					int b = yv + ((b_cb_i * cb + 128) >> 8);
+					int g = yv + ((g_cb_i * cb + g_cr_i * cr + 128) >> 8);
+					int r = yv + ((r_cr_i * cr + 128) >> 8);
+					out[(size_t)col * 4 + 0] = (uint8_t)(b < 0 ? 0 : (b > 255 ? 255 : b));
+					out[(size_t)col * 4 + 1] = (uint8_t)(g < 0 ? 0 : (g > 255 ? 255 : g));
+					out[(size_t)col * 4 + 2] = (uint8_t)(r < 0 ? 0 : (r > 255 ? 255 : r));
+					out[(size_t)col * 4 + 3] = lineA[col];
+				}
+			}
+		}
+		return;
+	}
+
 	const float r_cr = coeffs.r_cr, g_cb = coeffs.g_cb, g_cr = coeffs.g_cr, b_cb = coeffs.b_cb;
 	const int cw = (width + 1) / 2;
 	const float norm = (bitDepth == 8) ? 1.0f : (255.0f / (float)((1 << bitDepth) - 1));
-	const float c_center = (bitDepth == 8) ? 128.0f : (float)(1 << (bitDepth - 1));
 
 	const int workers = (int)ProcessorCount::Available();
 	#pragma omp parallel num_threads(workers)
@@ -133,7 +222,6 @@ static void ConvertYCbCr420ToBGRA(const uint8_t* pY, int yStride,
 			const int* cbUp = dy ? (int*)cbUp1.data() : (int*)cbUp0.data();
 			const int* crUp = dy ? (int*)crUp1.data() : (int*)crUp0.data();
 			if (dy == 0 || (row2 + 1) < height) {
-				// compute both rows' chroma once per pair (dy==0 computes into Up0+Up1)
 				if (dy == 0) {
 					int cy = row2 >> 1;
 					const uint8_t* cbTop = pCb + (size_t)cy * cbStride;
@@ -167,26 +255,42 @@ static void ConvertYCbCr420ToBGRA(const uint8_t* pY, int yStride,
 #ifdef __AVX2__
 			const __m256 center = _mm256_set1_ps(128.0f);
 			const __m256 half = _mm256_set1_ps(0.5f);
+			const __m256 vnorm = _mm256_set1_ps(norm);
+			const __m256 vy16 = _mm256_set1_ps(16.0f);
+			const __m256 vyLimScale = _mm256_set1_ps(1.1689f);
+			const __m256 vuvLimScale = _mm256_set1_ps(1.1429f);
+			const __m256 vbcb = _mm256_set1_ps(b_cb);
+			const __m256 vgcb = _mm256_set1_ps(g_cb);
+			const __m256 vgcr = _mm256_set1_ps(g_cr);
+			const __m256 vrcr = _mm256_set1_ps(r_cr);
+			const __m256i vOpaq = _mm256_set1_epi32((int)0xff000000);
 			const __m256i zero = _mm256_setzero_si256(), maxByte = _mm256_set1_epi32(255);
-			// Preserve the original scalar rounding for limited-range/HDR.
-			// The SIMD path is used only for full-range 8-bit opaque images.
-			for (; !hasAlpha && fullRange && bitDepth == 8 && col + 8 <= width; col += 8) {
-				__m256i yi = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(lineY+col)));
-				__m256 yv = _mm256_cvtepi32_ps(yi);
-				__m256 cb = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(cbUp+col))), center);
-				__m256 cr = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(crUp+col))), center);
-				// Match MSVC /fp:fast scalar contraction, including green's
-				// two successive FMAs (separate mul/add can round a byte up).
-				__m256 bf = _mm256_fmadd_ps(_mm256_set1_ps(b_cb), cb, yv);
-				__m256 gf = _mm256_fmadd_ps(_mm256_set1_ps(g_cr), cr,
-					_mm256_fmadd_ps(_mm256_set1_ps(g_cb), cb, yv));
-				__m256 rf = _mm256_fmadd_ps(_mm256_set1_ps(r_cr), cr, yv);
+			for (; col + 8 <= width; col += 8) {
+				__m256 yv;
+				if (bitDepth > 8) {
+					__m256i yi = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(lineY16 + col)));
+					yv = _mm256_mul_ps(_mm256_cvtepi32_ps(yi), vnorm);
+				} else {
+					__m256i yi = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(lineY + col)));
+					yv = _mm256_cvtepi32_ps(yi);
+				}
+				__m256 cb = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(cbUp + col))), center);
+				__m256 cr = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(crUp + col))), center);
+				if (!fullRange) {
+					yv = _mm256_mul_ps(_mm256_sub_ps(yv, vy16), vyLimScale);
+					cb = _mm256_mul_ps(cb, vuvLimScale);
+					cr = _mm256_mul_ps(cr, vuvLimScale);
+				}
+				__m256 bf = _mm256_fmadd_ps(vbcb, cb, yv);
+				__m256 gf = _mm256_fmadd_ps(vgcr, cr, _mm256_fmadd_ps(vgcb, cb, yv));
+				__m256 rf = _mm256_fmadd_ps(vrcr, cr, yv);
 				__m256i b = _mm256_min_epi32(maxByte, _mm256_max_epi32(zero, _mm256_cvttps_epi32(_mm256_add_ps(bf, half))));
 				__m256i g = _mm256_min_epi32(maxByte, _mm256_max_epi32(zero, _mm256_cvttps_epi32(_mm256_add_ps(gf, half))));
 				__m256i r = _mm256_min_epi32(maxByte, _mm256_max_epi32(zero, _mm256_cvttps_epi32(_mm256_add_ps(rf, half))));
-				__m256i bgra = _mm256_or_si256(_mm256_or_si256(b, _mm256_slli_epi32(g,8)),
-					_mm256_or_si256(_mm256_slli_epi32(r,16), _mm256_set1_epi32((int)0xff000000)));
-				_mm256_storeu_si256((__m256i*)(out+col*4), bgra);
+				__m256i a = hasAlpha ? _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(lineA + col))), 24) : vOpaq;
+				__m256i bgra = _mm256_or_si256(_mm256_or_si256(b, _mm256_slli_epi32(g, 8)),
+					_mm256_or_si256(_mm256_slli_epi32(r, 16), a));
+				_mm256_storeu_si256((__m256i*)(out + col * 4), bgra);
 			}
 #endif
 			for (; col < width; col++) {
@@ -321,51 +425,63 @@ void * HeifReader::ReadImage(int &width,
 		fastPath = (planeY != NULL && planeCb != NULL && planeCr != NULL);
 	}
 
-	if (fastPath && !has_alpha) {
-		width = image.get_width(heif_channel_Y);
-		height = image.get_height(heif_channel_Y);
+	if (fastPath) {
+		const uint8_t* planeA = NULL;
+		int strideA = 0;
+		bool alphaReady = !has_alpha;
+		if (has_alpha && image.has_channel(heif_channel_Alpha) && image.get_bits_per_pixel(heif_channel_Alpha) == 8 &&
+			image.get_width(heif_channel_Alpha) == image.get_width(heif_channel_Y) &&
+			image.get_height(heif_channel_Alpha) == image.get_height(heif_channel_Y)) {
+			planeA = image.get_plane(heif_channel_Alpha, &strideA);
+			alphaReady = (planeA != NULL);
+		}
+		if (alphaReady) {
+			width = image.get_width(heif_channel_Y);
+			height = image.get_height(heif_channel_Y);
 
-		if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION ||
-			abs((double)width * height) > MAX_IMAGE_PIXELS || width < 1 || height < 1) {
-			if ((double)width * height > MAX_IMAGE_PIXELS) {
-				outOfMemory = true;
+			if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION ||
+				abs((double)width * height) > MAX_IMAGE_PIXELS || width < 1 || height < 1) {
+				if ((double)width * height > MAX_IMAGE_PIXELS) {
+					outOfMemory = true;
+				}
+				heif_decoding_options_free(decode_options);
+				return NULL;
 			}
-			heif_decoding_options_free(decode_options);
-			return NULL;
-		}
 
-		pPixelData = new(std::nothrow) unsigned char[width * 4 * height];
-		if (pPixelData == NULL) {
-			outOfMemory = true;
-			heif_decoding_options_free(decode_options);
-			return NULL;
-		}
+			pPixelData = new(std::nothrow) unsigned char[(size_t)width * 4 * height];
+			if (pPixelData == NULL) {
+				outOfMemory = true;
+				heif_decoding_options_free(decode_options);
+				return NULL;
+			}
 
-		// Use the NCLX profile attached to the decoded image - this is exactly
-		// what libheif's conversion pipeline would consult (including profiles
-		// recovered from the bitstream).
-		YCbCrCoeffs coeffs = { 1.402f, -0.344136f, -0.714136f, 1.772f };
-		bool fullRange = true;
-		heif_color_profile_nclx* nclx = NULL;
-		heif_error nclx_err = heif_image_get_nclx_color_profile(raw_image, &nclx);
-		if (nclx_err.code == heif_error_Ok && nclx != NULL) {
-			coeffs = GetYCbCrToRGBCoefficients(nclx->matrix_coefficients);
-			fullRange = nclx->full_range_flag != 0;
-			heif_nclx_color_profile_free(nclx);
-		}
+			YCbCrCoeffs coeffs = { 1.402f, -0.344136f, -0.714136f, 1.772f };
+			bool fullRange = true;
+			unsigned int matrixCoeffs = 2;
+			heif_color_profile_nclx* nclx = NULL;
+			heif_error nclx_err = heif_image_get_nclx_color_profile(raw_image, &nclx);
+			if (nclx_err.code == heif_error_Ok && nclx != NULL) {
+				matrixCoeffs = nclx->matrix_coefficients;
+				coeffs = GetYCbCrToRGBCoefficients(matrixCoeffs);
+				fullRange = nclx->full_range_flag != 0;
+				heif_nclx_color_profile_free(nclx);
+			}
 
-		int chromaRows = image.get_height(heif_channel_Cb);
-		ConvertYCbCr420ToBGRA(planeY, strideY, planeCb, strideCb, planeCr, strideCr, chromaRows, pPixelData, width, height, has_alpha, NULL, 0, coeffs, fullRange, bppY);
+			int chromaRows = image.get_height(heif_channel_Cb);
+			ConvertYCbCr420ToBGRA(planeY, strideY, planeCb, strideCb, planeCr, strideCr, chromaRows, pPixelData, width, height, has_alpha, planeA, strideA, coeffs, fullRange, bppY, matrixCoeffs);
 
-		// An embedded ICC profile overrides the NCLX-derived color interpretation.
-		std::vector<uint8_t> iccp = image.get_raw_color_profile();
-		void* transform = ICCProfileTransform::CreateTransform(iccp.data(), (unsigned int)iccp.size(), ICCProfileTransform::FORMAT_BGRA);
-		if (transform != NULL) {
-			ICCProfileTransform::DoTransform(transform, pPixelData, pPixelData, width, height);
-			ICCProfileTransform::DeleteTransform(transform);
+			std::vector<uint8_t> iccp = image.get_raw_color_profile();
+			void* transform = ICCProfileTransform::CreateTransform(iccp.data(), (unsigned int)iccp.size(), ICCProfileTransform::FORMAT_BGRA);
+			if (transform != NULL) {
+				ICCProfileTransform::DoTransform(transform, pPixelData, pPixelData, width, height);
+				ICCProfileTransform::DeleteTransform(transform);
+			}
+			fastPath = true;
+		} else {
+			fastPath = false;
 		}
 	}
-	else {
+	if (!fastPath) {
 		// Fallback: original interleaved RGBA path (alpha images, HDR->8bit,
 		// monochrome, 444, unusual subsamplings etc.)
 		heif_image* rgba_image = NULL;
@@ -411,7 +527,7 @@ void * HeifReader::ReadImage(int &width,
 			return NULL;
 		}
 		std::vector<uint8_t> iccp = image.get_raw_color_profile();
-		void* transform = ICCProfileTransform::CreateTransform(iccp.data(), iccp.size(), ICCProfileTransform::FORMAT_RGBA);
+		void* transform = ICCProfileTransform::CreateTransform(iccp.data(), (unsigned int)iccp.size(), ICCProfileTransform::FORMAT_RGBA);
 		if (!ICCProfileTransform::DoTransform(transform, data, pPixelData, width, height, stride)) {
 			#pragma omp parallel for
 			for (int row = 0; row < height; row++) {
@@ -474,7 +590,7 @@ void * HeifReader::ReadImage(int &width,
 			if (exif_chunk != NULL) {
 				memcpy(exif_chunk, exif.data(), exif.size());
 				*((unsigned short*)exif_chunk) = _byteswap_ushort(0xFFE1);
-				*((unsigned short*)exif_chunk + 1) = _byteswap_ushort(exif.size() - 2);
+				*((unsigned short*)exif_chunk + 1) = _byteswap_ushort((unsigned short)(exif.size() - 2));
 			}
 		}
 	}

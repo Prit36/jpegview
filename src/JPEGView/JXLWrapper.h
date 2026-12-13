@@ -16,13 +16,14 @@ public:
 		void*& exif, // Pointer to Exif data (must be freed by caller)
 		bool& outOfMemory, // set to true when no memory to read image
 		const void* buffer, // memory address containing jxl compressed data.
-		int sizebytes); // size of jxl compressed data
+		int sizebytes, // size of jxl compressed data
+		bool* has_alpha = nullptr);
 
 	static void DeleteCache();
 
 private:
 	struct jxl_cache;
 	static jxl_cache cache;
-	static bool DecodeJpegXlOneShot(const uint8_t* jxl, size_t size, std::vector<uint8_t>* pixels, int& xsize,
+	static bool DecodeJpegXlOneShot(const uint8_t* jxl, size_t size, unsigned char*& outPixels, int& xsize,
 		int& ysize, bool& have_animation, int& frame_count, int& frame_time, std::vector<uint8_t>* icc_profile, bool& outOfMemory);
 };

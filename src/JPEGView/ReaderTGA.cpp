@@ -19,17 +19,204 @@
 
 #define ALPHA_OPAQUE 0xFF000000 // Used for masking out the alpha channel from a 32 bit RGBA pixel
 
+#include <immintrin.h>
+
 // Checks if all alpha values in a 32 bit image are zero. If yes the alpha channel should be ignored as the image
 // would just be black.
 static bool IsAlphaChannelValid(int width, int height, uint32* pImageData)
 {
+	size_t count = (size_t)width * height;
+	size_t i = 0;
+	__m256i acc = _mm256_setzero_si256();
+	const __m256i mask = _mm256_set1_epi32((int)ALPHA_OPAQUE);
+	for (; i + 8 <= count; i += 8) {
+		acc = _mm256_or_si256(acc, _mm256_and_si256(_mm256_loadu_si256((const __m256i*)(pImageData + i)), mask));
+	}
+	if (!_mm256_testz_si256(acc, acc)) return true;
 	uint32 pixel = 0;
-	for (int i = 0; i < width*height; i++)
-	{
-		pixel = pixel | (*pImageData & ALPHA_OPAQUE);
-		pImageData++;
+	for (; i < count; i++) {
+		pixel |= (pImageData[i] & ALPHA_OPAQUE);
 	}
 	return pixel != 0;
+}
+
+CJPEGImage* CReaderTGA::ReadTgaImageFromMemory(const void* buffer, size_t sizeBytes, COLORREF backgroundColor, bool& bOutOfMemory) {
+	bOutOfMemory = false;
+	if (!buffer || sizeBytes < 18) return NULL;
+	const byte* pData = (const byte*)buffer;
+	const byte* pEnd = pData + sizeBytes;
+
+	byte length = pData[0];
+	byte imageType = pData[2];
+	bool isIndexed = (imageType == TGA_INDEXED || imageType == TGA_RLE_INDEXED);
+	WORD colormapStart = *(const WORD*)(pData + 3);
+	WORD colormapLen = *(const WORD*)(pData + 5);
+	byte colormapBits = pData[7];
+	WORD width = *(const WORD*)(pData + 12);
+	WORD height = *(const WORD*)(pData + 14);
+	byte bits = pData[16];
+	byte attributes = pData[17];
+	bool flipVertically = ((attributes >> 5) & 1) == 0;
+
+	if (width <= 0 || height <= 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION ||
+		(bits != 8 && bits != 16 && bits != 15 && bits != 24 && bits != 32) ||
+		(imageType != TGA_INDEXED && imageType != TGA_RGB && imageType != TGA_MONO && imageType != TGA_RLE_INDEXED && imageType != TGA_RLE_RGB && imageType != TGA_RLE_MONO) ||
+		((imageType == TGA_MONO || imageType == TGA_RLE_MONO) && bits != 8) ||
+		(isIndexed && (colormapStart != 0 || colormapLen != 256 || colormapBits != 24)))
+	{
+		return NULL;
+	}
+
+	const byte* pSrc = pData + 18 + length;
+	if (pSrc > pEnd) return NULL;
+
+	const byte* palette = NULL;
+	if (isIndexed) {
+		if (pSrc + 768 > pEnd) return NULL;
+		palette = pSrc;
+		pSrc += 768;
+	}
+
+	int targetChannels = (bits == 32) ? 4 : 3;
+	int targetStride = Helpers::DoPadding(width * targetChannels, 4);
+	size_t numberOfBytesRequired = (size_t)targetStride * height;
+	if ((double)width * height > MAX_IMAGE_PIXELS) {
+		bOutOfMemory = true;
+		return NULL;
+	}
+	byte* pImageData = new(std::nothrow) byte[numberOfBytesRequired];
+	if (pImageData == NULL) {
+		bOutOfMemory = true;
+		return NULL;
+	}
+
+	// Write bottom-up directly when flipVertically is true to avoid a separate MirrorVInplace pass
+	const int dstRowStep = flipVertically ? -targetStride : targetStride;
+	byte* pRowStart = flipVertically ? (pImageData + (size_t)(height - 1) * targetStride) : pImageData;
+
+	if (imageType == TGA_MONO) {
+		if (pSrc + (size_t)width * height > pEnd) { delete[] pImageData; return NULL; }
+		for (int y = 0; y < height; y++) {
+			uint8* pLine = pRowStart;
+			for (int x = 0; x < width; x++) {
+				byte g = *pSrc++;
+				pLine[0] = g; pLine[1] = g; pLine[2] = g; pLine += 3;
+			}
+			pRowStart += dstRowStep;
+		}
+	} else if (imageType == TGA_INDEXED) {
+		if (pSrc + (size_t)width * height > pEnd) { delete[] pImageData; return NULL; }
+		for (int y = 0; y < height; y++) {
+			uint8* pLine = pRowStart;
+			for (int x = 0; x < width; x++) {
+				int idx = (*pSrc++) * 3;
+				pLine[0] = palette[idx]; pLine[1] = palette[idx + 1]; pLine[2] = palette[idx + 2]; pLine += 3;
+			}
+			pRowStart += dstRowStep;
+		}
+	} else if (imageType == TGA_RGB) {
+		if (bits == 24 || bits == 32) {
+			size_t srcStride = (size_t)(bits / 8) * width;
+			if (pSrc + srcStride * height > pEnd) { delete[] pImageData; return NULL; }
+			for (int y = 0; y < height; y++) {
+				memcpy(pRowStart, pSrc, srcStride);
+				pSrc += srcStride;
+				pRowStart += dstRowStep;
+			}
+		} else {
+			if (pSrc + (size_t)width * height * 2 > pEnd) { delete[] pImageData; return NULL; }
+			for (int y = 0; y < height; y++) {
+				uint8* pLine = pRowStart;
+				for (int x = 0; x < width; x++) {
+					unsigned short pixel = (unsigned short)(pSrc[0] | (pSrc[1] << 8));
+					pSrc += 2;
+					pLine[0] = (uint8)((pixel & 0x1f) << 3);
+					pLine[1] = (uint8)(((pixel >> 5) & 0x1f) << 3);
+					pLine[2] = (uint8)(((pixel >> 10) & 0x1f) << 3);
+					pLine += 3;
+				}
+				pRowStart += dstRowStep;
+			}
+		}
+	} else {
+		// RLE decode directly into destination row orientation
+		int channels = bits / 8;
+		int x = 0, y = 0;
+		byte* pDstLine = pRowStart;
+		while (y < height) {
+			if (pSrc >= pEnd) { delete[] pImageData; return NULL; }
+			byte rleID = *pSrc++;
+			bool useSameColor = (rleID >= 128);
+			int count = useSameColor ? (rleID - 127) : (rleID + 1);
+			byte sameCol[4]{};
+			if (useSameColor) {
+				if (pSrc + channels > pEnd) { delete[] pImageData; return NULL; }
+				memcpy(sameCol, pSrc, channels);
+				pSrc += channels;
+			} else {
+				if (pSrc + (size_t)count * channels > pEnd) { delete[] pImageData; return NULL; }
+			}
+			while (count > 0 && y < height) {
+				const byte* col = useSameColor ? sameCol : pSrc;
+				if (!useSameColor) pSrc += channels;
+				if (bits == 32) {
+					*((uint32*)(pDstLine + x * 4)) = *((const uint32*)col);
+				} else if (bits == 8) {
+					if (isIndexed) {
+						int idx = col[0] * 3;
+						pDstLine[x * 3 + 0] = palette[idx];
+						pDstLine[x * 3 + 1] = palette[idx + 1];
+						pDstLine[x * 3 + 2] = palette[idx + 2];
+					} else {
+						pDstLine[x * 3 + 0] = col[0];
+						pDstLine[x * 3 + 1] = col[0];
+						pDstLine[x * 3 + 2] = col[0];
+					}
+				} else {
+					pDstLine[x * 3 + 0] = col[0];
+					pDstLine[x * 3 + 1] = col[1];
+					pDstLine[x * 3 + 2] = col[2];
+				}
+				if (++x == width) {
+					x = 0;
+					y++;
+					pDstLine += dstRowStep;
+				}
+				count--;
+			}
+		}
+	}
+
+	if (targetChannels == 4) {
+		size_t totalPx = (size_t)width * height;
+		uint32* pImage32 = (uint32*)pImageData;
+		if (IsAlphaChannelValid(width, height, pImage32)) {
+			COLORREF bg = backgroundColor | ALPHA_OPAQUE;
+			uint8 bgR = GetRValue(bg), bgG = GetGValue(bg), bgB = GetBValue(bg);
+			uint32 bgPx = 0xFF000000u | ((uint32)bgR << 16) | ((uint32)bgG << 8) | bgB;
+			const __m256i alphaMask = _mm256_set1_epi32((int)0xFF000000u);
+			const __m256i vBgPx = _mm256_set1_epi32((int)bgPx);
+			size_t idx = 0;
+			for (; idx + 8 <= totalPx; idx += 8) {
+				__m256i v = _mm256_loadu_si256((const __m256i*)(pImage32 + idx));
+				__m256i a = _mm256_and_si256(v, alphaMask);
+				if (_mm256_testc_si256(a, alphaMask)) continue;
+				if (_mm256_testz_si256(a, alphaMask)) { _mm256_storeu_si256((__m256i*)(pImage32 + idx), vBgPx); continue; }
+				for (int k = 0; k < 8; k++) pImage32[idx + k] = Helpers::AlphaBlendBackground(pImage32[idx + k], bg);
+			}
+			for (; idx < totalPx; idx++) pImage32[idx] = Helpers::AlphaBlendBackground(pImage32[idx], bg);
+		} else {
+			const __m256i opaq = _mm256_set1_epi32((int)ALPHA_OPAQUE);
+			size_t idx = 0;
+			for (; idx + 8 <= totalPx; idx += 8) {
+				__m256i v = _mm256_loadu_si256((const __m256i*)(pImage32 + idx));
+				_mm256_storeu_si256((__m256i*)(pImage32 + idx), _mm256_or_si256(v, opaq));
+			}
+			for (; idx < totalPx; idx++) pImage32[idx] |= ALPHA_OPAQUE;
+		}
+	}
+
+	return new CJPEGImage(width, height, pImageData, NULL, targetChannels, 0, IF_TGA, false, 0, 1, 0);
 }
 
 

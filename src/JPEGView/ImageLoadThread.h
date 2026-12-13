@@ -116,15 +116,15 @@ private:
 	void DeleteCachedJxlDecoder();
 	void DeleteCachedAvifDecoder();
 
-	void ProcessReadJPEGRequest(CRequest * request);
-	void ProcessReadPNGRequest(CRequest * request);
-	void ProcessReadBMPRequest(CRequest * request);
-	void ProcessReadTGARequest(CRequest * request);
-	void ProcessReadWEBPRequest(CRequest * request);
-	void ProcessReadJXLRequest(CRequest* request);
-	void ProcessReadAVIFRequest(CRequest* request);
-	void ProcessReadHEIFRequest(CRequest * request);
-	void ProcessReadQOIRequest(CRequest * request);
+	void ProcessReadJPEGRequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadPNGRequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadBMPRequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadTGARequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadWEBPRequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadJXLRequest(CRequest* request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadAVIFRequest(CRequest* request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadHEIFRequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
+	void ProcessReadQOIRequest(CRequest * request, const void* mappedData = NULL, size_t mappedSize = 0);
 	void ProcessReadPSDRequest(CRequest * request);
 	void ProcessReadRAWRequest(CRequest * request);
 	void ProcessReadGDIPlusRequest(CRequest * request);

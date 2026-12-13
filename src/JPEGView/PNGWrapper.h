@@ -15,7 +15,8 @@ public:
 		void*& exif_chunk,        // Pointer to Exif data (must be freed by caller)
 		bool& outOfMemory,        // set to true when no memory to read image
 		void* buffer,             // memory address containing png compressed data
-		size_t sizebytes);
+		size_t sizebytes,
+		bool* has_alpha = nullptr);
 
 	static void DeleteCache();
 

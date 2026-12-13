@@ -61,9 +61,11 @@ void* PngReader::ReadImage(int& width,
 	void*& exif_chunk,
 	bool& outOfMemory,
 	void* buffer,
-	size_t sizebytes)
+	size_t sizebytes,
+	bool* has_alpha)
 {
 	exif_chunk = NULL;
+	if (has_alpha) *has_alpha = true;
 	if (buffer && sizebytes >= 33) {
 		unsigned int fw = _byteswap_ulong(*(unsigned int*)((char*)buffer + 16));
 		unsigned int fh = _byteswap_ulong(*(unsigned int*)((char*)buffer + 20));
@@ -76,6 +78,7 @@ void* PngReader::ReadImage(int& width,
 				has_animation = false;
 				frame_count = 1;
 				frame_time = 100;
+				if (has_alpha) *has_alpha = fp.has_alpha;
 				if (fp.exif_payload && fp.exif_size > 8 && fp.exif_size < 65528) {
 					exif_chunk = malloc(fp.exif_size + 10);
 					if (exif_chunk != NULL) {

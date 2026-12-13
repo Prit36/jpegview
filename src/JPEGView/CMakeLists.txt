@@ -126,6 +126,7 @@ target_link_directories(JPEGView PRIVATE
 )
 
 target_link_libraries(JPEGView PRIVATE
+    $<$<EQUAL:${CMAKE_SIZEOF_VOID_P},8>:${CMAKE_CURRENT_SOURCE_DIR}/mimalloc/lib64/mimalloc.lib>
     WICLoader
     turbojpeg-static
     libdeflate
@@ -172,12 +173,26 @@ if(MSVC)
     )
 endif()
 
+if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_link_options(JPEGView PRIVATE $<$<CONFIG:Release>:/INCLUDE:mi_version>)
+endif()
+
 set_target_properties(JPEGView PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
 )
 
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
     set(RUNTIME_DLL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bin/x64/Release")
+    foreach(MI_DLL mimalloc.dll mimalloc-redirect.dll)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mimalloc/bin64/${MI_DLL}")
+            add_custom_command(TARGET JPEGView POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_CURRENT_SOURCE_DIR}/mimalloc/bin64/${MI_DLL}"
+                    "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/${MI_DLL}"
+                COMMENT "Copying runtime dependency ${MI_DLL}"
+            )
+        endif()
+    endforeach()
 else()
     set(RUNTIME_DLL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bin/x86/Release")
 endif()

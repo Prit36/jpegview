@@ -23,6 +23,7 @@
 #include <immintrin.h>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace {
 
@@ -163,16 +164,19 @@ inline void UnfilterRowGeneric4(unsigned char* row, const unsigned char* prev, s
 // leaving room for the extra alpha bytes. In both cases every output store
 // is behind unread input. Predictors are channel-independent, so a BGRA
 // previous row and permuted residuals give exactly the original PNG pixels.
-void UnfilterColorCompact(const unsigned char* row, const unsigned char* prev,
+static inline uint32_t UnfilterColorCompact(const unsigned char* row, const unsigned char* prev,
                           size_t stride, int bpp, unsigned char ft, unsigned char* dst) {
 	const __m128i zero = _mm_setzero_si128();
 	const __m128i swap = _mm_setr_epi8(2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15);
+	__m256i alphaAnd256 = _mm256_set1_epi32(-1);
+	__m128i alphaAnd128 = _mm_set1_epi32(-1);
 	size_t i = 0;
 	if (bpp == 4 && (ft == 0 || ft == 2)) {
 		const __m256i swap256 = _mm256_broadcastsi128_si256(swap);
 		for (; i + 32 <= stride; i += 32) {
 			__m256i d = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(row+i)), swap256);
 			if (ft == 2 && prev) d = _mm256_add_epi8(d, _mm256_loadu_si256((const __m256i*)(prev+i)));
+			alphaAnd256 = _mm256_and_si256(alphaAnd256, d);
 			_mm256_storeu_si256((__m256i*)(dst+i), d);
 		}
 	}
@@ -180,14 +184,47 @@ void UnfilterColorCompact(const unsigned char* row, const unsigned char* prev,
 	if (bpp == 3 && (ft == 0 || ft == 2)) {
 		const __m128i expand = _mm_setr_epi8(2,1,0,(char)-1, 5,4,3,(char)-1,
 			8,7,6,(char)-1, 11,10,9,(char)-1);
-		const __m128i alpha = _mm_set1_epi32((int)0xff000000);
+		const __m256i alpha256 = _mm256_set1_epi32((int)0xff000000);
+		const __m128i alpha128 = _mm_set1_epi32((int)0xff000000);
+		for (; i + 28 <= stride; i += 24, o += 32) {
+			__m128i d0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(row + i)), expand);
+			__m128i d1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(row + i + 12)), expand);
+			__m256i d = _mm256_set_m128i(d1, d0);
+			if (ft == 2 && prev) d = _mm256_add_epi8(d, _mm256_loadu_si256((const __m256i*)(prev + o)));
+			_mm256_storeu_si256((__m256i*)(dst + o), _mm256_or_si256(d, alpha256));
+		}
 		for (; i + 16 <= stride; i += 12, o += 16) {
 			__m128i d = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(row+i)), expand);
 			if (ft == 2 && prev) d = _mm_add_epi8(d, _mm_loadu_si128((const __m128i*)(prev+o)));
-			_mm_storeu_si128((__m128i*)(dst+o), _mm_or_si128(d, alpha));
+			_mm_storeu_si128((__m128i*)(dst+o), _mm_or_si128(d, alpha128));
 		}
 	}
 	__m128i a = zero;
+	if (ft == 1) {
+		if (bpp == 4) {
+			for (; i + 16 <= stride; i += 16, o += 16) {
+				__m128i d = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(row + i)), swap);
+				d = _mm_add_epi8(d, a);
+				d = _mm_add_epi8(d, _mm_slli_si128(d, 4));
+				d = _mm_add_epi8(d, _mm_slli_si128(d, 8));
+				alphaAnd128 = _mm_and_si128(alphaAnd128, d);
+				_mm_storeu_si128((__m128i*)(dst + o), d);
+				a = _mm_srli_si128(d, 12);
+			}
+		} else if (bpp == 3) {
+			const __m128i expand = _mm_setr_epi8(2,1,0,(char)-1, 5,4,3,(char)-1,
+				8,7,6,(char)-1, 11,10,9,(char)-1);
+			const __m128i alpha128 = _mm_set1_epi32((int)0xff000000);
+			for (; i + 16 <= stride; i += 12, o += 16) {
+				__m128i d = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(row + i)), expand);
+				d = _mm_add_epi8(d, a);
+				d = _mm_add_epi8(d, _mm_slli_si128(d, 4));
+				d = _mm_add_epi8(d, _mm_slli_si128(d, 8));
+				_mm_storeu_si128((__m128i*)(dst + o), _mm_or_si128(d, alpha128));
+				a = _mm_srli_si128(d, 12);
+			}
+		}
+	}
 	for (; i < stride; i += bpp, o += 4) {
 		unsigned int dv;
 		if (bpp == 4) memcpy(&dv, row+i, 4);
@@ -204,9 +241,17 @@ void UnfilterColorCompact(const unsigned char* row, const unsigned char* prev,
 			r = _mm_add_epi8(d, _mm_sub_epi8(avg, odd));
 		} else if (ft == 4) r = _mm_add_epi8(d, PaethPixel16(a, b, c));
 		if (bpp == 3) r = _mm_or_si128(r, _mm_set1_epi32((int)0xff000000));
+		else alphaAnd128 = _mm_and_si128(alphaAnd128, r);
 		Store4(dst+o, r);
 		a = r;
 	}
+	if (bpp == 3) return 0xFFFFFFFFu;
+	__m128i lo = _mm256_castsi256_si128(alphaAnd256);
+	__m128i hi = _mm256_extracti128_si256(alphaAnd256, 1);
+	__m128i combined = _mm_and_si128(alphaAnd128, _mm_and_si128(lo, hi));
+	__m128i c2 = _mm_and_si128(combined, _mm_srli_si128(combined, 8));
+	__m128i c4 = _mm_and_si128(c2, _mm_srli_si128(c2, 4));
+	return (uint32_t)_mm_cvtsi128_si32(c4);
 }
 
 void UnfilterRow(unsigned char* row, const unsigned char* prev, size_t stride, int bpp, unsigned char ft,
@@ -318,6 +363,9 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 	// Default palette: opaque black (will be overwritten)
 	for (int i=0;i<256;i++){ palBGRA[i*4+0]=0; palBGRA[i*4+1]=0; palBGRA[i*4+2]=0; palBGRA[i*4+3]=255; }
 
+	struct IdatSpan { const unsigned char* ptr; unsigned int len; };
+	std::vector<IdatSpan> idatSpans;
+	bool hasPaletteAlpha = false;
 	size_t totalIdat = 0;
 	size_t idatCount = 0;
 	const unsigned char* firstIdat = nullptr;
@@ -352,12 +400,17 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 			if (haveIHDR && colorType == 3) {
 				int n = (int)len;
 				if (n > palEntries) n = palEntries;
-				for (int i=0;i<n;i++) palBGRA[i*4+3]= file[offScan+8 + i];
+				for (int i=0;i<n;i++) {
+					unsigned char a = file[offScan+8 + i];
+					palBGRA[i*4+3] = a;
+					if (a != 255) hasPaletteAlpha = true;
+				}
 			} else {
 				hasTRNSNonPalette = true;
 			}
 		} else if (memcmp(type, "IDAT", 4) == 0) {
 			if (idatCount++ == 0) firstIdat = file + offScan + 8;
+			idatSpans.push_back({ file + offScan + 8, len });
 			totalIdat += len;
 		}
 		else if (memcmp(type, "eXIf", 4) == 0) {
@@ -388,24 +441,16 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 	if (compIn < 0) return -1;
 
 	// Borrow a single IDAT directly. For multiple chunks, join into an
-	// uninitialized allocation (vector::resize used to zero every byte
-	// immediately before memcpy overwrote it).
+	// uninitialized allocation using the spans recorded during chunk scan.
 	std::unique_ptr<unsigned char, decltype(&free)> idat(nullptr, &free);
 	const unsigned char* compressed = firstIdat;
 	if (idatCount > 1) {
 		idat.reset((unsigned char*)malloc(totalIdat));
 		if (!idat) return -1;
 		unsigned char* idatDst = idat.get();
-		size_t off = 8;
-		while (off + 8 <= size) {
-			unsigned int len = _byteswap_ulong(*(const unsigned int*)(file + off));
-			if (off + 12 + (size_t)len > size) break;
-			const char* type = (const char*)(file + off + 4);
-			if (memcmp(type, "IDAT", 4) == 0) {
-				memcpy(idatDst, file + off + 8, len);
-				idatDst += len;
-			} else if (memcmp(type, "IEND", 4) == 0) { break; }
-			off += 12 + (size_t)len;
+		for (const auto& sp : idatSpans) {
+			memcpy(idatDst, sp.ptr, sp.len);
+			idatDst += sp.len;
 		}
 		compressed = idat.get();
 	}
@@ -432,7 +477,9 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 
 	int hist[5]={0};
 	const unsigned char* prev = nullptr;
+	bool hasAlpha = false;
 	if (isPalette) {
+		hasAlpha = hasPaletteAlpha;
 		for (unsigned int y = 0; y < h; y++) {
 			unsigned char* rin = raw + y * (1 + stride) + 1;
 			unsigned char* rout = pixels + (size_t)y * 4 * w;
@@ -451,6 +498,8 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 	} else {
 		int xmode = (colorType == 6 || colorType == 2) ? colorType : 0;
 		bool needPostTransform = (xmode == 0);
+		uint32_t compactAlphaAnd = 0xFFFFFFFFu;
+		uint8_t grayAlphaAnd = 0xFF;
 		for (unsigned int y = 0; y < h; y++) {
 			unsigned char* rin = raw + y * (1 + stride) + 1;
 			unsigned char* rout = pixels + (size_t)y * 4 * w;
@@ -458,7 +507,7 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 			if (ft > 4) { if (!compactColor) free(pixels); free(allocation); return -1; }
 			hist[ft]++;
 			if (compactColor) {
-				UnfilterColorCompact(rin, prev, stride, compIn, ft, rout);
+				compactAlphaAnd &= UnfilterColorCompact(rin, prev, stride, compIn, ft, rout);
 				prev = rout;
 				continue;
 			}
@@ -467,11 +516,13 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 				if (colorType == 0) {
 					for (unsigned int x = 0; x < w; x++) { unsigned char g = rin[x]; rout[x*4]=g; rout[x*4+1]=g; rout[x*4+2]=g; rout[x*4+3]=255; }
 				} else {
-					for (unsigned int x = 0; x < w; x++) { unsigned char g = rin[x*2], a = rin[x*2+1]; rout[x*4]=g; rout[x*4+1]=g; rout[x*4+2]=g; rout[x*4+3]=a; }
+					for (unsigned int x = 0; x < w; x++) { unsigned char g = rin[x*2], a = rin[x*2+1]; grayAlphaAnd &= a; rout[x*4]=g; rout[x*4+1]=g; rout[x*4+2]=g; rout[x*4+3]=a; }
 				}
 			}
 			prev = rin;
 		}
+		if (colorType == 6) hasAlpha = ((compactAlphaAnd & 0xFF000000u) != 0xFF000000u);
+		else if (colorType == 4) hasAlpha = (grayAlphaAnd != 0xFF);
 	}
 	if (!compactColor) free(allocation);
 	// print to stderr so pngbench captures
@@ -479,6 +530,7 @@ int FastPngDecode(const unsigned char* file, size_t size, FastPngImage& out) {
 	out.width = (int)w;
 	out.height = (int)h;
 	out.pixels = pixels;
+	out.has_alpha = hasAlpha;
 	out.exif_payload = nullptr;
 	out.exif_size = 0;
 	if (exif_data && exif_len > 8) {

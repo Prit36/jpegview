@@ -22,14 +22,10 @@
 }
 
 
-// forward declaration
-static HRESULT CopyWICBitmapToBuffer(IWICBitmapSource *piBitmapSource, byte* pBuffer);
-
 typedef byte* Allocator(int sizeInBytes);
 typedef void Deallocator(byte* buffer);
 
 // Checks if WIC is installed by asking for the WIC imaging factory.
-// WIC is integral part of Windows Vista and Windows 7 and can be installed for XP
 __declspec(dllexport) bool __stdcall WICPresent(void) {
 	bool wicPresent = false;
 	IWICImagingFactory *piImagingFactory = NULL;
@@ -42,8 +38,33 @@ __declspec(dllexport) bool __stdcall WICPresent(void) {
 	return wicPresent;
 }
 
-// Loads the given image file with WIC. Returns NULL if loading fails. Memory is allocated and deallocated by the
-// given function pointers be decouple from CRT version
+static HRESULT CopyWICBitmapToBuffer(IWICImagingFactory *piImagingFactory, IWICBitmapSource *piBitmapSource, byte* targetBuffer) {
+	HRESULT hr = S_OK;
+	UINT width = 0;
+	UINT height = 0;
+	WICPixelFormatGUID pf = { 0 };
+	piBitmapSource->GetSize(&width, &height);
+	piBitmapSource->GetPixelFormat(&pf);
+
+	if (pf == GUID_WICPixelFormat32bppBGR) {
+		UINT stride = width * 4;
+		WICRect rc = { 0, 0, (int)width, (int)height };
+		return piBitmapSource->CopyPixels(&rc, stride, stride * height, targetBuffer);
+	}
+
+	IWICFormatConverter *piFormatConverter = NULL;
+	IFS(piImagingFactory->CreateFormatConverter(&piFormatConverter));
+	IFS(piFormatConverter->Initialize(piBitmapSource, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom));
+	if (SUCCEEDED(hr)) {
+		UINT stride = width * 4;
+		WICRect rc = { 0, 0, (int)width, (int)height };
+		IFS(piFormatConverter->CopyPixels(&rc, stride, stride * height, targetBuffer));
+	}
+
+	RELEASE_INTERFACE(piFormatConverter);
+	return hr;
+}
+
 __declspec(dllexport) byte* __stdcall LoadImageWithWIC(LPCWSTR fileName, Allocator* allocator, Deallocator* deallocator,
 	unsigned int* width, unsigned int* height) {
 
@@ -59,7 +80,7 @@ __declspec(dllexport) byte* __stdcall LoadImageWithWIC(LPCWSTR fileName, Allocat
 
 	byte* bitmapBuffer = NULL;
 
-	if (frameCount > 0) {
+	if (frameCount == 1) {
 		IFS(piDecoder->GetFrame(0, &piBitmapFrame));
 		if (SUCCEEDED(hr)) {
 			piBitmapFrame->GetSize(width, height);
@@ -67,7 +88,7 @@ __declspec(dllexport) byte* __stdcall LoadImageWithWIC(LPCWSTR fileName, Allocat
 				if ((double)*width * *height <= MAX_IMAGE_PIXELS) {
 					bitmapBuffer = allocator(*width * *height * 4);
 					if (bitmapBuffer != NULL) {
-						hr = CopyWICBitmapToBuffer(piBitmapFrame, bitmapBuffer);
+						hr = CopyWICBitmapToBuffer(piImagingFactory, piBitmapFrame, bitmapBuffer);
 						if (!SUCCEEDED(hr)) {
 							deallocator(bitmapBuffer);
 							bitmapBuffer = NULL;
@@ -84,30 +105,6 @@ __declspec(dllexport) byte* __stdcall LoadImageWithWIC(LPCWSTR fileName, Allocat
 	RELEASE_INTERFACE(piImagingFactory);
 
 	return bitmapBuffer;
-}
-
-static HRESULT CopyWICBitmapToBuffer(IWICBitmapSource *piBitmapSource, byte* targetBuffer) {
-	HRESULT hr = S_OK;
-	UINT width = 0;
-	UINT height = 0;
-	IWICImagingFactory *piImagingFactory = NULL;
-	IWICFormatConverter *piFormatConverter = NULL;
-
-	IFS(CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, IID_IWICImagingFactory, (LPVOID*) &piImagingFactory));
-	IFS(piImagingFactory->CreateFormatConverter(&piFormatConverter));
-	IFS(piFormatConverter->Initialize(piBitmapSource, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom));
-	IFS(piFormatConverter->GetSize(&width, &height));
-
-	if (SUCCEEDED(hr)) {
-		UINT stride = width * 4;
-		WICRect rc = { 0, 0, (int)width, (int)height };
-		IFS(piFormatConverter->CopyPixels(&rc, stride, stride * height, targetBuffer));
-	}
-
-	RELEASE_INTERFACE(piFormatConverter);
-	RELEASE_INTERFACE(piImagingFactory);
-
-	return hr;
 }
 
 

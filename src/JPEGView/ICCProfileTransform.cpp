@@ -13,8 +13,8 @@ void* ICCProfileTransform::sRGBProfile = NULL;
 
 void* ICCProfileTransform::CreateTransform(const void* profile, unsigned int size, PixelFormat format)
 {
-	if (profile == NULL || size == 0)
-		return NULL; // No ICC Profile
+	if (!CSettingsProvider::This().UseEmbeddedColorProfiles() || profile == NULL || size == 0)
+		return NULL; // Embedded profiles disabled or missing
 	if (sRGBProfile == NULL) {
 		try {
 			sRGBProfile = cmsCreate_sRGBProfile();

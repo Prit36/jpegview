@@ -14,7 +14,8 @@ public:
 		void*& exif, // Pointer to Exif data (must be freed by caller)
 		bool& outOfMemory, // set to true when no memory to read image
 		const void* buffer, // memory address containing webp compressed data.
-		int sizebytes); // size of webp compressed data
+		int sizebytes, // size of webp compressed data
+		bool* has_alpha = nullptr);
 
 	static void DeleteCache();
 

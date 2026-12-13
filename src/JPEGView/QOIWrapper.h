@@ -9,7 +9,8 @@ public:
 		int& bpp,     // BYTES (not bits) PER PIXEL.
 		bool& outOfMemory, // set to true when no memory to read image
 		const void* buffer, // memory address containing qoi compressed data.
-		int sizebytes); // size of qoi compressed data.
+		int sizebytes, // size of qoi compressed data.
+		bool* has_alpha = nullptr);
 
 	// Compress image data into QOI stream, returns compressed data.
 	static void* Compress(const void* buffer, // address of image in memory, format must be 3 bytes per pixel BRGBGR with padding to 4 byte boundary

@@ -7,6 +7,7 @@
 #include "MaxImageDef.h"
 #include "Helpers.h"
 #include "ICCProfileTransform.h"
+#include "SettingsProvider.h"
 
 struct WebpReaderWriter::webp_cache {
 	WebPAnimDecoder* decoder;
@@ -15,9 +16,39 @@ struct WebpReaderWriter::webp_cache {
 	int width;
 	int height;
 	void* transform;
+	bool has_alpha;
 };
 
 WebpReaderWriter::webp_cache WebpReaderWriter::cache = { 0 };
+
+// Zero-allocation RIFF chunk scanner for WEBP EXIF and ICCP metadata
+static void ScanWebpMetadataChunks(const uint8_t* data, size_t size,
+	const uint8_t*& outIcc, size_t& outIccSize,
+	const uint8_t*& outExif, size_t& outExifSize)
+{
+	outIcc = nullptr; outIccSize = 0;
+	outExif = nullptr; outExifSize = 0;
+	if (size < 12 || memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WEBP", 4) != 0)
+		return;
+	size_t off = 12;
+	while (off + 8 <= size) {
+		const uint8_t* hdr = data + off;
+		uint32_t chunkSize = (uint32_t)hdr[4] | ((uint32_t)hdr[5] << 8) | ((uint32_t)hdr[6] << 16) | ((uint32_t)hdr[7] << 24);
+		size_t payload = off + 8;
+		if (payload + chunkSize > size)
+			break;
+		if (outIcc == nullptr && memcmp(hdr, "ICCP", 4) == 0) {
+			outIcc = data + payload;
+			outIccSize = chunkSize;
+		} else if (outExif == nullptr && memcmp(hdr, "EXIF", 4) == 0) {
+			outExif = data + payload;
+			outExifSize = chunkSize;
+		}
+		if ((outIcc || !CSettingsProvider::This().UseEmbeddedColorProfiles()) && outExif)
+			break;
+		off = payload + (((size_t)chunkSize + 1) & ~(size_t)1);
+	}
+}
 
 void* WebpReaderWriter::ReadImage(int& width,
 	int& height,
@@ -28,7 +59,8 @@ void* WebpReaderWriter::ReadImage(int& width,
 	void*& exif_chunk,
 	bool& outOfMemory,
 	const void* buffer,
-	int sizebytes)
+	int sizebytes,
+	bool* has_alpha)
 {
 	uint8* pPixelData = NULL;
 	WebPBitstreamFeatures features;
@@ -36,54 +68,63 @@ void* WebpReaderWriter::ReadImage(int& width,
 	nchannels = 4;
 	outOfMemory = false;
 	exif_chunk = NULL;
+	if (has_alpha) *has_alpha = true;
 
 	if (!cache.decoder || !cache.data.bytes) {
-		if (!WebPGetInfo((const uint8_t*)buffer, sizebytes, &width, &height))
-			return NULL;
-		if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION)
-			return NULL;
 		if (WebPGetFeatures((const uint8_t*)buffer, sizebytes, &features) != VP8_STATUS_OK)
+			return NULL;
+		width = features.width;
+		height = features.height;
+		if (width <= 0 || height <= 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION)
 			return NULL;
 		if ((double)width * height > MAX_IMAGE_PIXELS) {
 			outOfMemory = true;
 			return NULL;
 		}
 
-		// Check for ICCP chunk
-		WebPData data;
-		data.bytes = (const uint8_t*)buffer;
-		data.size = sizebytes;
-		WebPDemuxer* demuxer = WebPDemux(&data);
-		WebPChunkIterator chunk_iter;
+		const uint8_t* iccPtr = nullptr, * exifPtr = nullptr;
+		size_t iccSize = 0, exifSize = 0;
+		ScanWebpMetadataChunks((const uint8_t*)buffer, (size_t)sizebytes, iccPtr, iccSize, exifPtr, exifSize);
+
 		void* transform = NULL;
-		
-		if (WebPDemuxGetChunk(demuxer, "ICCP", 1, &chunk_iter))
-			transform = ICCProfileTransform::CreateTransform(chunk_iter.chunk.bytes, chunk_iter.chunk.size, ICCProfileTransform::FORMAT_BGRA);
-		WebPDemuxReleaseChunkIterator(&chunk_iter);
-		if (WebPDemuxGetChunk(demuxer, "EXIF", 1, &chunk_iter)) {
-			WebPData exif = chunk_iter.chunk;
-			if (exif.size > 8 && exif.size < 65528 && exif.bytes != NULL) {
-				exif_chunk = malloc(exif.size + 10);
-				if (exif_chunk != NULL) {
-					memcpy(exif_chunk, "\xFF\xE1\0\0Exif\0\0", 10);
-					*((unsigned short*)exif_chunk + 1) = _byteswap_ushort(exif.size + 8);
-					memcpy((uint8_t*)exif_chunk + 10, exif.bytes, exif.size);
-				}
+		if (iccPtr && iccSize > 0 && CSettingsProvider::This().UseEmbeddedColorProfiles())
+			transform = ICCProfileTransform::CreateTransform(iccPtr, (unsigned int)iccSize, ICCProfileTransform::FORMAT_BGRA);
+
+		if (exifPtr && exifSize > 8 && exifSize < 65528) {
+			exif_chunk = malloc(exifSize + 10);
+			if (exif_chunk != NULL) {
+				memcpy(exif_chunk, "\xFF\xE1\0\0Exif\0\0", 10);
+				*((unsigned short*)exif_chunk + 1) = _byteswap_ushort((unsigned short)(exifSize + 8));
+				memcpy((uint8_t*)exif_chunk + 10, exifPtr, exifSize);
 			}
 		}
-		WebPDemuxReleaseChunkIterator(&chunk_iter);
-		WebPDemuxDelete(demuxer);
 
-		has_animation = features.has_animation;
+		has_animation = features.has_animation != 0;
+		if (has_alpha) *has_alpha = (features.has_alpha != 0);
 		if (!has_animation) {
-			int nStride = width * nchannels;
-			int size = height * nStride;
+			size_t nStride = (size_t)width * nchannels;
+			size_t size = (size_t)height * nStride;
 			pPixelData = new(std::nothrow) unsigned char[size];
 			if (pPixelData == NULL) {
+				ICCProfileTransform::DeleteTransform(transform);
 				outOfMemory = true;
 				return NULL;
 			}
-			WebPDecodeBGRAInto((const uint8_t*)buffer, sizebytes, pPixelData, size, nStride);
+			WebPDecoderConfig config;
+			WebPInitDecoderConfig(&config);
+			config.options.use_threads = 1;
+			config.output.colorspace = MODE_BGRA;
+			config.output.is_external_memory = 1;
+			config.output.u.RGBA.rgba = pPixelData;
+			config.output.u.RGBA.stride = (int)nStride;
+			config.output.u.RGBA.size = size;
+			VP8StatusCode st = WebPDecode((const uint8_t*)buffer, sizebytes, &config);
+			WebPFreeDecBuffer(&config.output);
+			if (st != VP8_STATUS_OK) {
+				ICCProfileTransform::DeleteTransform(transform);
+				delete[] pPixelData;
+				return NULL;
+			}
 
 			// ICCP transform in place
 			ICCProfileTransform::DoTransform(transform, pPixelData, pPixelData, width, height);
@@ -91,7 +132,7 @@ void* WebpReaderWriter::ReadImage(int& width,
 
 			return pPixelData;
 		}
-	
+
 		// Cache WebP data and decoder to keep track of where we are in the file
 		DeleteCache();
 		WebPAnimDecoderOptions anim_config;
@@ -105,6 +146,9 @@ void* WebpReaderWriter::ReadImage(int& width,
 		cache.width = width;
 		cache.height = height;
 		cache.transform = transform;
+		cache.has_alpha = (features.has_alpha != 0);
+	} else {
+		if (has_alpha) *has_alpha = cache.has_alpha;
 	}
 	WebPAnimDecoder* decoder = cache.decoder;
 	WebPData webp_data = cache.data;

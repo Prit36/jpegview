@@ -2087,13 +2087,102 @@ static void RotateBlockToDIB(const int16* pSrc, uint8* pTgt, int nWidth, int nHe
 							 int nXStart, int nYStart, int nBlockWidth, int nBlockHeight,
 							 int simdPixelsPerRegister) {
 	int nPaddedWidth = Helpers::DoPadding(nWidth, simdPixelsPerRegister);
-	int nPaddedHeight = Helpers::DoPadding(nHeight, simdPixelsPerRegister);
 	int nIncTargetLine = nHeight * 4;
-	int nIncSource = nPaddedWidth * 3 - nBlockWidth * 3;
-	const int16* pSource = pSrc + nPaddedWidth * 3 * nYStart + nXStart * 3;
-	uint8* pTarget = pTgt + nHeight * 4 * nXStart + nYStart * 4;
-	uint8* pStartYPtr = pTarget;
+	int srcRowStride = nPaddedWidth * 3;
+	const int16* pSource = pSrc + (size_t)nPaddedWidth * 3 * nYStart + (size_t)nXStart * 3;
+	uint8* pTarget = pTgt + (size_t)nHeight * 4 * nXStart + (size_t)nYStart * 4;
 	int nLoopX = Helpers::DoPadding(nBlockWidth, simdPixelsPerRegister) / simdPixelsPerRegister;
+
+#if defined(_WIN64) || defined(__AVX2__)
+	if (simdPixelsPerRegister == 16 || simdPixelsPerRegister == 8) {
+		const int stepShorts = simdPixelsPerRegister;
+		const int chunkStrideShorts = stepShorts * 3; // B chunk + G chunk + R chunk
+		const __m128i fp05 = _mm_set1_epi16(42);
+		const __m128i ff8 = _mm_set1_epi8((char)0xFF);
+		const int subBlocks = (simdPixelsPerRegister == 16) ? 2 : 1;
+
+		for (int j = 0; j < nLoopX; j++) {
+			const int16* pSrcBlk = pSource + (size_t)j * chunkStrideShorts;
+			uint8* pTgtBlk = pTarget + (size_t)j * simdPixelsPerRegister * nIncTargetLine;
+
+			int i = 0;
+			for (; i + 8 <= nBlockHeight; i += 8) {
+				const int16* pRow = pSrcBlk + (size_t)i * srcRowStride;
+				uint8* pDstCol = pTgtBlk + (size_t)i * 4;
+
+				for (int sb = 0; sb < subBlocks; sb++) {
+					const int off = sb * 8;
+					const int16* pB = pRow + off;
+					const int16* pG = pRow + stepShorts + off;
+					const int16* pR = pRow + 2 * stepShorts + off;
+
+					__m128i b0 = _mm_loadu_si128((const __m128i*)(pB));
+					__m128i b1 = _mm_loadu_si128((const __m128i*)(pB + srcRowStride));
+					__m128i b2 = _mm_loadu_si128((const __m128i*)(pB + 2 * srcRowStride));
+					__m128i b3 = _mm_loadu_si128((const __m128i*)(pB + 3 * srcRowStride));
+					__m128i b4 = _mm_loadu_si128((const __m128i*)(pB + 4 * srcRowStride));
+					__m128i b5 = _mm_loadu_si128((const __m128i*)(pB + 5 * srcRowStride));
+					__m128i b6 = _mm_loadu_si128((const __m128i*)(pB + 6 * srcRowStride));
+					__m128i b7 = _mm_loadu_si128((const __m128i*)(pB + 7 * srcRowStride));
+
+					__m128i g0 = _mm_loadu_si128((const __m128i*)(pG));
+					__m128i g1 = _mm_loadu_si128((const __m128i*)(pG + srcRowStride));
+					__m128i g2 = _mm_loadu_si128((const __m128i*)(pG + 2 * srcRowStride));
+					__m128i g3 = _mm_loadu_si128((const __m128i*)(pG + 3 * srcRowStride));
+					__m128i g4 = _mm_loadu_si128((const __m128i*)(pG + 4 * srcRowStride));
+					__m128i g5 = _mm_loadu_si128((const __m128i*)(pG + 5 * srcRowStride));
+					__m128i g6 = _mm_loadu_si128((const __m128i*)(pG + 6 * srcRowStride));
+					__m128i g7 = _mm_loadu_si128((const __m128i*)(pG + 7 * srcRowStride));
+
+					__m128i r0 = _mm_loadu_si128((const __m128i*)(pR));
+					__m128i r1 = _mm_loadu_si128((const __m128i*)(pR + srcRowStride));
+					__m128i r2 = _mm_loadu_si128((const __m128i*)(pR + 2 * srcRowStride));
+					__m128i r3 = _mm_loadu_si128((const __m128i*)(pR + 3 * srcRowStride));
+					__m128i r4 = _mm_loadu_si128((const __m128i*)(pR + 4 * srcRowStride));
+					__m128i r5 = _mm_loadu_si128((const __m128i*)(pR + 5 * srcRowStride));
+					__m128i r6 = _mm_loadu_si128((const __m128i*)(pR + 6 * srcRowStride));
+					__m128i r7 = _mm_loadu_si128((const __m128i*)(pR + 7 * srcRowStride));
+
+					Transpose8x8_16bit(b0, b1, b2, b3, b4, b5, b6, b7);
+					Transpose8x8_16bit(g0, g1, g2, g3, g4, g5, g6, g7);
+					Transpose8x8_16bit(r0, r1, r2, r3, r4, r5, r6, r7);
+
+					uint8* pDst = pDstCol + (size_t)off * nIncTargetLine;
+					const __m128i bs[8] = { b0, b1, b2, b3, b4, b5, b6, b7 };
+					const __m128i gs[8] = { g0, g1, g2, g3, g4, g5, g6, g7 };
+					const __m128i rs[8] = { r0, r1, r2, r3, r4, r5, r6, r7 };
+					for (int k = 0; k < 8; k++) {
+						__m128i b8 = _mm_packus_epi16(_mm_srai_epi16(_mm_add_epi16(bs[k], fp05), 6), fp05);
+						__m128i g8 = _mm_packus_epi16(_mm_srai_epi16(_mm_add_epi16(gs[k], fp05), 6), fp05);
+						__m128i r8 = _mm_packus_epi16(_mm_srai_epi16(_mm_add_epi16(rs[k], fp05), 6), fp05);
+						__m128i bg = _mm_unpacklo_epi8(b8, g8);
+						__m128i ra = _mm_unpacklo_epi8(r8, ff8);
+						_mm_storeu_si128((__m128i*)(pDst), _mm_unpacklo_epi16(bg, ra));
+						_mm_storeu_si128((__m128i*)(pDst + 16), _mm_unpackhi_epi16(bg, ra));
+						pDst += nIncTargetLine;
+					}
+				}
+			}
+
+			// Scalar tail for remaining < 8 rows
+			int nTargetIncrement = simdPixelsPerRegister * nIncTargetLine - 2;
+			for (; i < nBlockHeight; i++) {
+				const int16* pRowSrc = pSrcBlk + (size_t)i * srcRowStride;
+				uint8* pRowTgt = pTgtBlk + (size_t)i * 4;
+				pRowSrc = RotateLineToDIB_1(pRowSrc, pRowTgt, nIncTargetLine, simdPixelsPerRegister);
+				pRowTgt++;
+				pRowSrc = RotateLineToDIB(pRowSrc, pRowTgt, nIncTargetLine, simdPixelsPerRegister);
+				pRowTgt++;
+				pRowSrc = RotateLineToDIB(pRowSrc, pRowTgt, nIncTargetLine, simdPixelsPerRegister);
+				(void)pRowTgt;
+			}
+		}
+		return;
+	}
+#endif
+
+	int nIncSource = nPaddedWidth * 3 - nBlockWidth * 3;
+	uint8* pStartYPtr = pTarget;
 	int nTargetIncrement = simdPixelsPerRegister * nIncTargetLine - 2;
 
 	for (int i = 0; i < nBlockHeight; i++) {

@@ -67,6 +67,21 @@ CXMMImage::CXMMImage(int nWidth, int nHeight, int nFirstX, int nLastX, int nFirs
 				}
 			}
 		} else {
+			const __m128i mb0 = _mm_setr_epi8(0, -1, 3, -1, 6, -1, 9, -1, 12, -1, 15, -1, -1, -1, -1, -1);
+			const __m128i mb1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 2, -1, 5, -1);
+			const __m128i mb2 = _mm_setr_epi8(8, -1, 11, -1, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+			const __m128i mb3 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 1, -1, 4, -1, 7, -1, 10, -1, 13, -1);
+
+			const __m128i mg0 = _mm_setr_epi8(1, -1, 4, -1, 7, -1, 10, -1, 13, -1, -1, -1, -1, -1, -1, -1);
+			const __m128i mg1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, -1, 3, -1, 6, -1);
+			const __m128i mg2 = _mm_setr_epi8(9, -1, 12, -1, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+			const __m128i mg3 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, 2, -1, 5, -1, 8, -1, 11, -1, 14, -1);
+
+			const __m128i mr0 = _mm_setr_epi8(2, -1, 5, -1, 8, -1, 11, -1, 14, -1, -1, -1, -1, -1, -1, -1);
+			const __m128i mr1 = _mm_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 1, -1, 4, -1, 7, -1);
+			const __m128i mr2 = _mm_setr_epi8(10, -1, 13, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+			const __m128i mr3 = _mm_setr_epi8(-1, -1, -1, -1, 0, -1, 3, -1, 6, -1, 9, -1, 12, -1, 15, -1);
+
 			for (int j = 0; j < nSectionHeight; j++) {
 				const uint8* pSrc = (const uint8*)pDIB + ((size_t)nFirstY + j) * (size_t)nSrcLineWidthPadded + (size_t)nFirstX * nChannels;
 				uint16* pDst = (unsigned short*)m_pMemory + (size_t)j * 3 * (size_t)m_nPaddedWidth;
@@ -75,6 +90,26 @@ CXMMImage::CXMMImage(int nWidth, int nHeight, int nFirstX, int nLastX, int nFirs
 				uint16* pDstR = pDst + 2 * m_nPaddedWidth;
 
 				int i = 0;
+				// Ensure 48-byte SIMD read stays within source scanlines (safe on all rows except possibly last 48B of last row)
+				int safeSimdEnd = (nFirstY + j + 1 < nHeight) ? (nSectionWidth - 15) : min(nSectionWidth - 15, nWidth - nFirstX - 16);
+				for (; i < safeSimdEnd; i += 16) {
+					const __m128i* pSrc128 = (const __m128i*)(pSrc + (size_t)i * 3);
+					__m128i v0 = _mm_loadu_si128(pSrc128);
+					__m128i v1 = _mm_loadu_si128(pSrc128 + 1);
+					__m128i v2 = _mm_loadu_si128(pSrc128 + 2);
+
+					__m128i b_lo = _mm_or_si128(_mm_shuffle_epi8(v0, mb0), _mm_shuffle_epi8(v1, mb1));
+					__m128i b_hi = _mm_or_si128(_mm_shuffle_epi8(v1, mb2), _mm_shuffle_epi8(v2, mb3));
+					_mm256_storeu_si256((__m256i*)(pDstB + i), _mm256_slli_epi16(_mm256_set_m128i(b_hi, b_lo), 6));
+
+					__m128i g_lo = _mm_or_si128(_mm_shuffle_epi8(v0, mg0), _mm_shuffle_epi8(v1, mg1));
+					__m128i g_hi = _mm_or_si128(_mm_shuffle_epi8(v1, mg2), _mm_shuffle_epi8(v2, mg3));
+					_mm256_storeu_si256((__m256i*)(pDstG + i), _mm256_slli_epi16(_mm256_set_m128i(g_hi, g_lo), 6));
+
+					__m128i r_lo = _mm_or_si128(_mm_shuffle_epi8(v0, mr0), _mm_shuffle_epi8(v1, mr1));
+					__m128i r_hi = _mm_or_si128(_mm_shuffle_epi8(v1, mr2), _mm_shuffle_epi8(v2, mr3));
+					_mm256_storeu_si256((__m256i*)(pDstR + i), _mm256_slli_epi16(_mm256_set_m128i(r_hi, r_lo), 6));
+				}
 				for (; i + 4 <= nSectionWidth; i += 4) {
 					int s0 = i * 3;
 					pDstB[i] = ((uint16)pSrc[s0]) << 6;

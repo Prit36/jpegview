@@ -12,6 +12,7 @@ struct FastPngImage {
 	unsigned char* pixels = nullptr;   // BGRA, malloc'd, caller frees
 	void* exif_payload = nullptr;      // raw eXIf chunk payload, malloc'd, caller frees
 	size_t exif_size = 0;
+	bool has_alpha = true;             // false when guaranteed opaque (no pixel has alpha != 255)
 };
 
 // Returns 0 on success (out filled). Returns -1 when the image is not eligible

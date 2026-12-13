@@ -4,6 +4,7 @@
 #include "Helpers.h"
 #include "BasicProcessing.h"
 #include "MaxImageDef.h"
+#include "ProcessorCount.h"
 
 //////////////////////////////////////////////////////////////////////////////////
 // BITMAP reading
@@ -33,6 +34,86 @@ static void ReadUShort(FILE* file, uint16* pUShort) {
 
 static void ReadUInt(FILE* file, uint32* pUInt) {
 	fread(pUInt, sizeof(uint32), 1, file);
+}
+
+CJPEGImage* CReaderBMP::ReadBmpImageFromMemory(const void* buffer, size_t sizeBytes, bool& bOutOfMemory) {
+	bOutOfMemory = false;
+	if (!buffer || sizeBytes < 14 + sizeof(BMINFOHEADER)) return NULL;
+	const uint8* pBuf = (const uint8*)buffer;
+
+	BMHEADER header;
+	memcpy(&header.type, pBuf, 2);
+	memcpy(&header.size, pBuf + 2, 4);
+	memcpy(&header.reserved1, pBuf + 6, 2);
+	memcpy(&header.reserved2, pBuf + 8, 2);
+	memcpy(&header.offset, pBuf + 10, 4);
+
+	BMINFOHEADER infoheader;
+	memcpy(&infoheader, pBuf + 14, sizeof(BMINFOHEADER));
+
+	if (infoheader.bits != 24 && infoheader.bits != 32 && infoheader.bits != 8) return NULL;
+	if (infoheader.width > MAX_IMAGE_DIMENSION || infoheader.width <= 0 || abs(infoheader.height) > MAX_IMAGE_DIMENSION) return NULL;
+	if ((double)infoheader.width * abs(infoheader.height) > MAX_IMAGE_PIXELS) {
+		bOutOfMemory = true;
+		return NULL;
+	}
+
+	uint8 palette[4 * 256];
+	if (infoheader.bits == 8) {
+		size_t palOff = (size_t)infoheader.size + 14;
+		if (palOff + 256 * 4 > sizeBytes) return NULL;
+		memcpy(palette, pBuf + palOff, 256 * 4);
+	}
+
+	bool bFlipped;
+	if (infoheader.height < 0) {
+		infoheader.height = -infoheader.height;
+		bFlipped = false;
+	} else {
+		bFlipped = true;
+	}
+
+	int bytesPerPixel = infoheader.bits / 8;
+	int paddedWidth = Helpers::DoPadding(infoheader.width * bytesPerPixel, 4);
+	size_t fileSizeBytes = (size_t)infoheader.height * (size_t)paddedWidth;
+	if (fileSizeBytes == 0 || fileSizeBytes > MAX_BMP_FILE_SIZE) {
+		bOutOfMemory = fileSizeBytes > MAX_BMP_FILE_SIZE;
+		return NULL;
+	}
+	if ((size_t)header.offset + fileSizeBytes > sizeBytes) return NULL;
+
+	uint8* pDest = new(std::nothrow) uint8[fileSizeBytes];
+	if (pDest == NULL) {
+		bOutOfMemory = true;
+		return NULL;
+	}
+
+	const uint8* pSrc = pBuf + header.offset;
+	if (!bFlipped) {
+		memcpy(pDest, pSrc, fileSizeBytes);
+	} else {
+		// Fill destination ascending so virtual-alloc zero-fill faults stay forward-sequential
+		const int h = infoheader.height;
+		const int workers = min(6, (int)ProcessorCount::Available());
+		#pragma omp parallel for schedule(static) num_threads(workers) if (fileSizeBytes >= (1 << 20))
+		for (int nLine = 0; nLine < h; nLine++) {
+			memcpy(pDest + (size_t)nLine * (size_t)paddedWidth,
+				pSrc + (size_t)(h - 1 - nLine) * (size_t)paddedWidth,
+				(size_t)paddedWidth);
+		}
+	}
+
+	if (infoheader.bits == 8) {
+		uint8* pTemp = (uint8*)CBasicProcessing::Convert8bppTo32bppDIB(infoheader.width, infoheader.height, pDest, palette);
+		delete[] pDest;
+		pDest = pTemp;
+		infoheader.bits = 32;
+	}
+
+	CJPEGImage* pImage = (pDest == NULL) ? NULL : new CJPEGImage(infoheader.width, infoheader.height, pDest, NULL, infoheader.bits / 8,
+		0, IF_WindowsBMP, false, 0, 1, 0);
+	bOutOfMemory = pImage == NULL;
+	return pImage;
 }
 
 CJPEGImage* CReaderBMP::ReadBmpImage(LPCTSTR strFileName, bool& bOutOfMemory) {
